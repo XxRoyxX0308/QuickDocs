@@ -55,6 +55,17 @@ pub fn blocks<'a>(e: &'a Element, visit: &mut impl FnMut(&'a Arc<Element>)) {
     }
 }
 
+/// The same for changing them.
+pub fn blocks_mut(e: &mut Element, visit: &mut impl FnMut(&mut Element)) {
+    for e in e.elements_mut() {
+        match e.name.as_str() {
+            "w:p" | "w:tbl" => visit(e),
+            "w:sdt" | "w:sdtContent" | "w:customXml" => blocks_mut(e, visit),
+            _ => {}
+        }
+    }
+}
+
 /// The way to a paragraph: the index of a child on each level.
 pub fn path(e: &Element, paragraph: usize) -> Option<Vec<usize>> {
     let mut left = paragraph;

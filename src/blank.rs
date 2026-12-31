@@ -2,6 +2,7 @@
 //! there is no template file.
 
 use crate::doc::Doc;
+use crate::google;
 use crate::package::Package;
 use crate::xml::{Element, NS_A, NS_R, NS_W, build, escaped};
 
@@ -26,6 +27,7 @@ pub struct Design {
     accents: [&'static str; 6],
 }
 
+/// Word and Google Docs have all of these fonts, so that documents look the same in both.
 pub const DESIGNS: [Design; 5] = [
     Design {
         name: "Plain",
@@ -45,8 +47,8 @@ pub const DESIGNS: [Design; 5] = [
     },
     Design {
         name: "Modern",
-        heading_fonts: ("Segoe UI Semibold", "Microsoft JhengHei"),
-        text_fonts: ("Segoe UI", "Microsoft JhengHei"),
+        heading_fonts: ("Trebuchet MS", "Microsoft JhengHei"),
+        text_fonts: ("Trebuchet MS", "Microsoft JhengHei"),
         size: 10.5, line: 1.3, after: 9.0, is_justified: false, is_centered: false,
         heading_color: "1F7A56",
         accents: ["1F7A56", "2B6CB0", "E07A3F", "C9A227", "8E5EA2", "64748B"],
@@ -55,7 +57,7 @@ pub const DESIGNS: [Design; 5] = [
         name: "Essay",
         heading_fonts: ("Georgia", "PMingLiU"),
         text_fonts: ("Georgia", "PMingLiU"),
-        size: 11.5, line: 1.4, after: 7.0, is_justified: true, is_centered: false,
+        size: 12.0, line: 1.4, after: 7.0, is_justified: true, is_centered: false,
         heading_color: "6B2D1F",
         accents: ["8C3B2A", "2F5D73", "A9742B", "4F6B3A", "6F4A73", "6B625B"],
     },
@@ -109,11 +111,7 @@ pub fn new(design: &Design) -> Doc {
     add("styles", "word/styles.xml", styles(design), &office("wordprocessingml.styles"));
     add("settings", "word/settings.xml", part("w:settings", settings), &office("wordprocessingml.settings"));
     add("theme", "word/theme/theme1.xml", theme(design), &office("theme"));
-    let app = build(
-        r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>QuickDocs</Application></Properties>"#,
-    );
-    package.insert_xml("docProps/app.xml", app, &office("extended-properties"));
-    package.relate("", "extended-properties", "docProps/app.xml");
+    google::mark(&mut package, google::Origin::Here);
     Doc::new(package).expect("it has all parts it needs")
 }
 
@@ -152,7 +150,7 @@ fn styles(design: &Design) -> Element {
     let size = (design.size * 2.0).round() as i64;
     let align = if design.is_justified { r#"<w:jc w:val="both"/>"# } else { "" };
     let defaults = format!(
-        r#"<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="zh-TW" w:bidi="ar-SA"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="{}" w:line="{}" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>"#,
+        r#"<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/><w:kern w:val="2"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="zh-TW" w:bidi="ar-SA"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:overflowPunct w:val="0"/><w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/><w:spacing w:after="{}" w:line="{}" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>"#,
         twips(design.after),
         (design.line * 240.0).round() as i64,
     );
@@ -231,7 +229,7 @@ pub fn look(name: &str, design: &Design) -> Option<Element> {
         "Quote" => {
             let accent = design.accents[0];
             style("paragraph", "Quote", &format!("{next}<w:qFormat/>"), &format!(
-                r#"<w:pPr><w:pBdr><w:left w:val="single" w:sz="18" w:space="10" w:color="{accent}"/></w:pBdr><w:ind w:left="480" w:right="480"/></w:pPr><w:rPr><w:i/><w:color w:val="4A545C"/></w:rPr>"#
+                r#"<w:pPr><w:pBdr><w:left w:val="single" w:sz="18" w:space="10" w:color="{accent}" w:themeColor="accent1"/></w:pBdr><w:ind w:left="480" w:right="480"/></w:pPr><w:rPr><w:i/><w:color w:val="4A545C"/></w:rPr>"#
             ))
         }
         "QuickDocs Code" => style("paragraph", "QuickDocsCode", &base("Normal"),
@@ -262,35 +260,42 @@ pub fn look(name: &str, design: &Design) -> Option<Element> {
         }
         "Table Grid" => {
             let sides = ["top", "left", "bottom", "right", "insideH", "insideV"];
-            table_style("TableGrid", name, &sides, "single", 4, "auto", "")
+            table_style("TableGrid", name, &sides, "single", r#"w:color="auto""#, "")
         }
         "QuickDocs Lines" => {
             let head = r#"<w:tblStylePr w:type="firstRow"><w:rPr><w:b/></w:rPr><w:tcPr><w:tcBorders><w:bottom w:val="single" w:sz="12" w:space="0" w:color="auto"/></w:tcBorders></w:tcPr></w:tblStylePr>"#;
-            table_style("QuickDocsLines", name, &["top", "bottom", "insideH"], "single", 4, "A5ADB3", head)
+            table_style("QuickDocsLines", name, &["top", "bottom", "insideH"], "single", r#"w:color="A5ADB3""#, head)
         }
         "QuickDocs Colors" => {
             let accent = design.accents[0];
             let head = format!(
                 r#"<w:tblStylePr w:type="firstRow"><w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="{accent}" w:themeFill="accent1"/></w:tcPr></w:tblStylePr><w:tblStylePr w:type="band2Horz"><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="EDF1F0"/></w:tcPr></w:tblStylePr>"#
             );
-            table_style("QuickDocsColors", name, &["top", "bottom"], "single", 4, accent, &head)
+            let color = format!(r#"w:color="{accent}" w:themeColor="accent1""#);
+            table_style("QuickDocsColors", name, &["top", "bottom"], "single", &color, &head)
         }
         _ => return None,
     };
     Some(e)
 }
 
-/// The space above and below the text in the cells of new tables, in twips.
-const CELL_SPACE: i64 = 40;
+/// The space around the text in the cells of new tables, in twips: above and below, and at the sides.
+/// These are whole pixels, and so are the lines, as Google Docs makes them whole anyway. This way,
+/// tables are as high there as they are in Word.
+const CELL_SPACE: [i64; 2] = [45, 105];
 
-fn table_style(id: &str, name: &str, sides: &[&str], kind: &str, width: u32, color: &str, more: &str) -> Element {
+/// How wide the lines of new tables are, in eighths of a point.
+const LINE_WIDTH: u32 = 6;
+
+fn table_style(id: &str, name: &str, sides: &[&str], kind: &str, color: &str, more: &str) -> Element {
+    let [above, beside] = CELL_SPACE;
     let edges: String = sides
         .iter()
-        .map(|side| format!(r#"<w:{side} w:val="{kind}" w:sz="{width}" w:space="0" w:color="{color}"/>"#))
+        .map(|side| format!(r#"<w:{side} w:val="{kind}" w:sz="{LINE_WIDTH}" w:space="0" {color}/>"#))
         .collect();
     let own = if name.starts_with("QuickDocs") { r#" w:customStyle="1""# } else { "" };
     build(&format!(
-        r#"<w:style w:type="table"{own} w:styleId="{id}"><w:name w:val="{name}"/><w:basedOn w:val="TableNormal"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:tblPr><w:tblStyleRowBandSize w:val="1"/><w:tblBorders>{edges}</w:tblBorders><w:tblCellMar><w:top w:w="{CELL_SPACE}" w:type="dxa"/><w:bottom w:w="{CELL_SPACE}" w:type="dxa"/></w:tblCellMar></w:tblPr>{more}</w:style>"#
+        r#"<w:style w:type="table"{own} w:styleId="{id}"><w:name w:val="{name}"/><w:basedOn w:val="TableNormal"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:tblPr><w:tblStyleRowBandSize w:val="1"/><w:tblBorders>{edges}</w:tblBorders><w:tblCellMar><w:top w:w="{above}" w:type="dxa"/><w:left w:w="{beside}" w:type="dxa"/><w:bottom w:w="{above}" w:type="dxa"/><w:right w:w="{beside}" w:type="dxa"/></w:tblCellMar></w:tblPr>{more}</w:style>"#
     ))
 }
 

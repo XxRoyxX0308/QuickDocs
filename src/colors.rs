@@ -32,7 +32,12 @@ impl Color {
     }
 
     pub fn is_light(self) -> bool {
-        self.r as f32 * 0.3 + self.g as f32 * 0.59 + self.b as f32 * 0.11 > 150.0
+        self.light() > 150.0
+    }
+
+    /// How bright it is, up to 255.
+    pub fn light(self) -> f32 {
+        self.r as f32 * 0.3 + self.g as f32 * 0.59 + self.b as f32 * 0.11
     }
 
     /// Between this color and another one.

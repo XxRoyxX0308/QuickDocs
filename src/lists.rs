@@ -170,7 +170,11 @@ impl Counter {
 fn sign(own: &Level, levels: &[Level], counts: &[Option<i64>; 9]) -> String {
     match own.format.as_str() {
         "none" if !own.text.contains('%') => return own.text.clone(),
-        "bullet" => return own.text.chars().map(usual_sign).collect(),
+        "bullet" => {
+            let fonts = own.rpr.as_ref().and_then(|look| look.child("w:rFonts"));
+            let font = fonts.and_then(|f| f.attr("w:ascii").or(f.attr("w:hAnsi"))).unwrap_or_default();
+            return own.text.chars().map(|sign| usual_sign(sign, font)).collect();
+        }
         _ => {}
     }
     let mut out = String::new();
@@ -189,9 +193,57 @@ fn sign(own: &Level, levels: &[Level], counts: &[Option<i64>; 9]) -> String {
     out
 }
 
+/// What the letters of the font Symbol look like, from `!` to `~`.
+const SYMBOLS: [u16; 94] = [
+    0x21, 0x2200, 0x23, 0x2203, 0x25, 0x26, 0x220B, 0x28, 0x29, 0x2217, 0x2B, 0x2C, 0x2212, 0x2E, 0x2F, 0x30,
+    0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x2245, 0x391,
+    0x392, 0x3A7, 0x394, 0x395, 0x3A6, 0x393, 0x397, 0x399, 0x3D1, 0x39A, 0x39B, 0x39C, 0x39D, 0x39F, 0x3A0,
+    0x398, 0x3A1, 0x3A3, 0x3A4, 0x3A5, 0x3C2, 0x3A9, 0x39E, 0x3A8, 0x396, 0x5B, 0x2234, 0x5D, 0x22A5, 0x5F,
+    0x203E, 0x3B1, 0x3B2, 0x3C7, 0x3B4, 0x3B5, 0x3C6, 0x3B3, 0x3B7, 0x3B9, 0x3D5, 0x3BA, 0x3BB, 0x3BC, 0x3BD,
+    0x3BF, 0x3C0, 0x3B8, 0x3C1, 0x3C3, 0x3C4, 0x3C5, 0x3D6, 0x3C9, 0x3BE, 0x3C8, 0x3B6, 0x7B, 0x7C, 0x7D,
+    0x223C,
+];
+
+/// The same for the second half of the font, from 0xA0 on.
+const MORE_SYMBOLS: [u16; 95] = [
+    0x20AC, 0x3D2, 0x2032, 0x2264, 0x2044, 0x221E, 0x192, 0x2663, 0x2666, 0x2665, 0x2660, 0x2194, 0x2190,
+    0x2191, 0x2192, 0x2193, 0xB0, 0xB1, 0x2033, 0x2265, 0xD7, 0x221D, 0x2202, 0x2022, 0xF7, 0x2260, 0x2261,
+    0x2248, 0x2026, 0x23D0, 0x23AF, 0x21B5, 0x2135, 0x2111, 0x211C, 0x2118, 0x2297, 0x2295, 0x2205, 0x2229,
+    0x222A, 0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209, 0x2220, 0x2207, 0xAE, 0xA9, 0x2122, 0x220F,
+    0x221A, 0x22C5, 0xAC, 0x2227, 0x2228, 0x21D4, 0x21D0, 0x21D1, 0x21D2, 0x21D3, 0x25CA, 0x2329, 0xAE, 0xA9,
+    0x2122, 0x2211, 0x239B, 0x239C, 0x239D, 0x23A1, 0x23A2, 0x23A3, 0x23A7, 0x23A8, 0x23A9, 0x23AA, 0x0, 0x232A,
+    0x222B, 0x2320, 0x23AE, 0x2321, 0x239E, 0x239F, 0x23A0, 0x23A4, 0x23A5, 0x23A6, 0x23AB, 0x23AC, 0x23AD,
+];
+
 /// Signs from the fonts Symbol and Wingdings, as every font has them.
-pub fn usual_sign(sign: char) -> char {
+pub fn usual_sign(sign: char, font: &str) -> char {
+    let code = sign as usize;
+    if font == "Symbol" && (0xF021..0xF0FF).contains(&code) {
+        let place = code - 0xF000;
+        let known = SYMBOLS.get(place - 0x21).or(place.checked_sub(0xA0).and_then(|place| MORE_SYMBOLS.get(place)));
+        return known.and_then(|code| char::from_u32(*code as u32)).filter(|c| *c != '\0').unwrap_or(sign);
+    }
     match sign {
+        // Numbers in circles.
+        '\u{F081}'..='\u{F08A}' => char::from_u32(sign as u32 - 0xF081 + 0x2460).unwrap_or(sign),
+        '\u{F08C}'..='\u{F095}' => char::from_u32(sign as u32 - 0xF08C + 0x2776).unwrap_or(sign),
+        '\u{F022}' => '\u{2702}',
+        '\u{F028}' => '\u{260E}',
+        '\u{F02A}' => '\u{2709}',
+        '\u{F046}' => '\u{261E}',
+        '\u{F04A}' => '\u{263A}',
+        '\u{F04C}' => '\u{2639}',
+        '\u{F052}' => '\u{2611}',
+        '\u{F06D}' => '\u{274D}',
+        '\u{F072}' => '\u{2752}',
+        '\u{F0A3}' => '\u{25A1}',
+        '\u{F0AB}' => '\u{2605}',
+        '\u{F0DF}' => '\u{2190}',
+        '\u{F0E1}' => '\u{2191}',
+        '\u{F0E2}' => '\u{2193}',
+        '\u{F0E8}' => '\u{2794}',
+        '\u{F0F0}' => '\u{21E8}',
+        '\u{F0FD}' => '\u{2612}',
         '\u{F0B7}' | '\u{F09F}' => '\u{2022}',
         '\u{F06C}' => '\u{25CF}',
         '\u{F0A7}' => '\u{25AA}',
@@ -385,6 +437,13 @@ pub fn restart(numbering: &mut Element, id: &str) -> Option<String> {
     Some(new.to_string())
 }
 
+/// Lets a level of a list begin with another number.
+pub fn begin_at(numbering: &mut Element, id: &str, level: usize, start: i64) {
+    let Some(num) = numbering.elements_mut().find(|e| e.name == "w:num" && e.attr("w:numId") == Some(id)) else { return };
+    let start = Element::new("w:startOverride").with("w:val", start);
+    num.push(Element::new("w:lvlOverride").with("w:ilvl", level).add(start));
+}
+
 /// Puts a child behind all others of its kind.
 fn insert_last(parent: &mut Element, child: Element) {
     let rank = |name: &str| ORDER.iter().position(|o| *o == name).unwrap_or(ORDER.len());
@@ -416,6 +475,14 @@ mod tests {
         ] {
             assert_eq!(number(n, format), text, "{format}");
         }
+    }
+
+    #[test]
+    fn signs_depend_on_their_font() {
+        assert_eq!((usual_sign('\u{F0A8}', "Symbol"), usual_sign('\u{F0A8}', "Wingdings")), ('\u{2666}', '\u{25A1}'));
+        assert_eq!((usual_sign('\u{F061}', "Symbol"), usual_sign('\u{F0B3}', "Symbol")), ('\u{3B1}', '\u{2265}'));
+        assert_eq!((usual_sign('\u{F0FE}', "Symbol"), usual_sign('\u{F083}', "Wingdings")), ('\u{23AD}', '\u{2462}'));
+        assert_eq!((usual_sign('a', "Symbol"), usual_sign('\u{F0F0}', "Symbol")), ('a', '\u{F0F0}'));
     }
 
     #[test]

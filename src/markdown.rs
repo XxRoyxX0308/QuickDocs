@@ -5,13 +5,14 @@ use crate::colors::Color;
 use crate::doc::{Doc, Story};
 use crate::flow::{self, Spot};
 use crate::images;
-use crate::inline::{PAGE_END, THING};
+use crate::inline::{COLUMN_END, PAGE_END, THING};
 use crate::pages::{Laid, Pages, Setter};
 use crate::styles::{Kind, Script, Style};
 use crate::table;
 use crate::typing::{self, LetterChange, PARAGRAPH_ORDER};
 use crate::words::{Paragraph, Shown};
 use crate::xml::{Element, Node, NS_R};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The font for code, and the color behind it.
@@ -60,7 +61,7 @@ fn plain(paragraph: &Paragraph) -> String {
         Shown::Text(text) => text.as_str(),
         Shown::Thing(_) | Shown::Nothing => "",
     });
-    shown.collect::<String>().replace([THING, PAGE_END], "")
+    shown.collect::<String>().replace([THING, PAGE_END, COLUMN_END], "")
 }
 
 pub fn write(doc: &Doc) -> String {
@@ -197,8 +198,8 @@ fn write_runs(paragraph: &Paragraph, base: &Style) -> String {
         };
         let text = match &run.shown {
             Shown::Text(number) if run.note.is_some() => format!("[^{number}]"),
-            Shown::Same if is_code => run.typed.replace([THING, PAGE_END], ""),
-            Shown::Same => escaped(&run.typed.replace([THING, PAGE_END], "")),
+            Shown::Same if is_code => run.typed.replace([THING, PAGE_END, COLUMN_END], ""),
+            Shown::Same => escaped(&run.typed.replace([THING, PAGE_END, COLUMN_END], "")),
             Shown::Text(text) => escaped(text),
             Shown::Thing(index) => {
                 let words = paragraph.things[*index].description.replace(['[', ']', '\n'], " ");
@@ -276,12 +277,14 @@ fn escaped(text: &str) -> String {
 // ---- Reading ----
 
 /// Text with one look.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Part {
     text: String,
     marks: Marks,
     /// The address of a picture, which has the text as its description.
     picture: Option<String>,
+    /// The text is the name of a note.
+    is_note: bool,
 }
 
 /// A document with the paragraphs of a plain text.
@@ -295,13 +298,23 @@ pub fn read_plain(text: &str) -> Doc {
 
 /// Reads Markdown. Pictures are looked for in the folder of the file.
 pub fn read(text: &str, folder: Option<&Path>) -> Doc {
-    let mut reader = Reader { doc: blank::new(&DESIGNS[0]), blocks: Vec::new(), folder, lists: Vec::new(), list_end: 0 };
-    reader.doc.need_look("QuickDocs Code", Kind::Paragraph);
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text).replace("\r\n", "\n").replace('\t', "    ");
-    let lines: Vec<&str> = text.split('\n').collect();
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    let names = take_names(&mut lines);
+    let mut reader = Reader {
+        doc: blank::new(&DESIGNS[0]),
+        blocks: Vec::new(),
+        folder,
+        names,
+        lists: Vec::new(),
+        list_end: 0,
+        places: 0,
+        notes: Vec::new(),
+    };
+    reader.doc.need_look("QuickDocs Code", Kind::Paragraph);
     reader.lines(&lines);
     let blocks = std::mem::take(&mut reader.blocks);
-    let mut doc = reader.doc;
+    let Reader { mut doc, notes, .. } = reader;
     if let Some(body) = doc.body_mut()
         && !blocks.is_empty()
     {
@@ -309,13 +322,81 @@ pub fn read(text: &str, folder: Option<&Path>) -> Doc {
         let last = ends_with_table.then(|| Element::new("w:p"));
         body.children.splice(0..1, blocks.into_iter().chain(last).map(Node::from));
     }
+    notes.iter().for_each(|note| add_note(&mut doc, note));
     doc
+}
+
+/// Stands where a note has to be added.
+const NOTE: char = '\u{F8FF}';
+
+fn add_note(doc: &mut Doc, note: &str) {
+    let text = doc.text(&Story::Body);
+    let Some((paragraph, at)) = text.split('\n').enumerate().find_map(|(index, line)| Some((index, line.find(NOTE)?))) else {
+        return;
+    };
+    let spot = Spot::new(paragraph, at);
+    if let Some(body) = doc.body_mut() {
+        typing::remove(body, spot, Spot::new(paragraph, at + NOTE.len_utf8()));
+    }
+    let Some(story) = doc.add_note(spot) else { return };
+    let end = doc.text(&story).len();
+    let plain: String = parts_of(note, &Marks::default(), &HashMap::new()).into_iter().map(|part| part.text).collect();
+    if let Some(own) = doc.story_mut(&story) {
+        typing::insert(own, Spot::new(0, end), &plain);
+    }
+}
+
+/// Addresses and notes that have a name, by that name. They stand in lines of their own, such as
+/// `[name]: address`, and those of notes begin with `^`.
+fn take_names(lines: &mut Vec<&str>) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let mut is_code = false;
+    lines.retain(|line| {
+        let text = line.trim_start();
+        is_code ^= text.starts_with("```") || text.starts_with("~~~");
+        let named = text.strip_prefix('[').and_then(|text| text.split_once("]:"));
+        let named = named.filter(|(name, _)| !is_code && line.len() - text.len() < 4 && !name.is_empty() && !name.contains(']'));
+        let Some((name, value)) = named else { return true };
+        let address = || value.split_whitespace().next().unwrap_or_default().trim_matches(['<', '>']);
+        let value = if name.starts_with('^') { value.trim() } else { address() };
+        names.entry(name.to_lowercase()).or_insert_with(|| value.to_owned());
+        false
+    });
+    names
+}
+
+/// Takes a text apart in which every four letters stand for three bytes.
+fn from_base64(text: &str) -> Option<Vec<u8>> {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut bytes, mut bits, mut count) = (Vec::with_capacity(text.len() * 3 / 4), 0u32, 0);
+    for letter in text.bytes().take_while(|b| *b != b'=') {
+        bits = bits << 6 | LETTERS.iter().position(|own| *own == letter)? as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    Some(bytes)
+}
+
+/// The name of a place in the document that a link leads to. Word only knows letters and numbers.
+fn place_name(name: &str) -> String {
+    let letters = name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' });
+    std::iter::once('_').chain(letters).take(40).collect()
 }
 
 struct Reader<'a> {
     doc: Doc,
     blocks: Vec<Element>,
     folder: Option<&'a Path>,
+    /// Addresses and notes, by their name.
+    names: HashMap<String, String>,
+    /// How many headings have a name for links.
+    places: usize,
+    /// The notes, in the order of the text.
+    notes: Vec<String>,
     /// The lists that are open: how far their text is to the right, whether they have numbers, and
     /// their ids.
     lists: Vec<(usize, bool, String)>,
@@ -323,12 +404,17 @@ struct Reader<'a> {
     list_end: usize,
 }
 
-/// The number of `#` at the start.
-fn heading(line: &str) -> Option<(usize, &str)> {
+/// The number of `#` at the start, the text, and the name for links, which can stand behind it.
+fn heading(line: &str) -> Option<(usize, &str, Option<&str>)> {
     let level = line.bytes().take_while(|b| *b == b'#').count();
     let rest = &line[level..];
     let is_heading = (1..=6).contains(&level) && (rest.is_empty() || rest.starts_with(' '));
-    is_heading.then(|| (level, rest.trim().trim_end_matches('#').trim_end()))
+    let rest = rest.trim();
+    let (text, name) = match rest.strip_suffix('}').and_then(|text| text.rsplit_once("{#")) {
+        Some((text, name)) => (text.trim_end(), Some(name)),
+        None => (rest, None),
+    };
+    is_heading.then(|| (level, text.trim_end_matches('#').trim_end(), name))
 }
 
 fn is_rule(line: &str) -> bool {
@@ -336,17 +422,17 @@ fn is_rule(line: &str) -> bool {
     signs.len() >= 3 && ['-', '*', '_'].iter().any(|sign| signs.iter().all(|c| c == sign))
 }
 
-/// A line of a list: whether it has a number, how many letters its sign takes, and its text.
-fn list_item(line: &str) -> Option<(bool, usize, &str)> {
+/// A line of a list: its number if it has one, how many letters its sign takes, and its text.
+fn list_item(line: &str) -> Option<(Option<i64>, usize, &str)> {
     let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
     let digits = line.len() - rest.len();
     if (1..=9).contains(&digits)
         && let Some(text) = rest.strip_prefix(". ").or(rest.strip_prefix(") "))
     {
-        return Some((true, digits + 2, text));
+        return Some((line[..digits].parse().ok(), digits + 2, text));
     }
     let text = ["- ", "* ", "+ "].iter().find_map(|sign| line.strip_prefix(sign))?;
-    (!is_rule(line)).then_some((false, 2, text))
+    (!is_rule(line)).then_some((None, 2, text))
 }
 
 fn cells_of(line: &str) -> Vec<String> {
@@ -417,9 +503,9 @@ impl Reader<'_> {
                 at = end + 1;
                 continue;
             }
-            if let Some((has_numbers, width, text)) = list_item(trimmed) {
+            if let Some((number, width, text)) = list_item(trimmed) {
                 let level = self.lists.iter().filter(|(own, ..)| *own <= indent).count().min(8);
-                let id = self.list(level, has_numbers, indent + width);
+                let id = self.list(level, number, indent + width);
                 let mut text = text.trim_start().to_owned();
                 at += 1;
                 // Lines that go on without a sign.
@@ -432,16 +518,19 @@ impl Reader<'_> {
                     Some("[x] " | "[X] ") => format!("\u{2611} {}", &text[4..]),
                     _ => text,
                 };
-                let mut p = self.paragraph(None, &text);
+                // Headings can have numbers as well.
+                let mut p = match heading(&text) {
+                    Some((level, text, name)) => self.heading(level, text, name),
+                    None => self.paragraph(None, &text),
+                };
                 let own = Element::new("w:numPr").add(val("w:ilvl", level)).add(val("w:numId", id));
                 p.need("w:pPr", &["w:pPr"]).put(own, &PARAGRAPH_ORDER);
                 self.blocks.push(p);
                 self.list_end = self.blocks.len();
                 continue;
             }
-            if let Some((level, text)) = heading(trimmed) {
-                let look = self.doc.need_look(&format!("heading {}", level.min(3)), Kind::Paragraph);
-                let p = self.paragraph(Some(&look), text);
+            if let Some((level, text, name)) = heading(trimmed) {
+                let p = self.heading(level, text, name);
                 self.blocks.push(p);
                 at += 1;
                 continue;
@@ -495,15 +584,33 @@ impl Reader<'_> {
         }
     }
 
+    fn heading(&mut self, level: usize, text: &str, name: Option<&str>) -> Element {
+        let look = self.doc.need_look(&format!("heading {}", level.min(3)), Kind::Paragraph);
+        let mut p = self.paragraph(Some(&look), text);
+        if let Some(name) = name {
+            self.places += 1;
+            let start = Element::new("w:bookmarkStart").with("w:id", self.places).with("w:name", place_name(name));
+            p.children.insert(1, start.into());
+            p.push(Element::new("w:bookmarkEnd").with("w:id", self.places));
+        }
+        p
+    }
+
     /// The id of the list for a line at this level.
-    fn list(&mut self, level: usize, has_numbers: bool, indent: usize) -> String {
+    fn list(&mut self, level: usize, number: Option<i64>, indent: usize) -> String {
+        let has_numbers = number.is_some();
         if self.list_end != self.blocks.len() {
             self.lists.clear();
         }
         // The same list goes on, and one of the same kind inside of it is a part of it.
         let same = |list: &&(usize, bool, String)| list.1 == has_numbers;
         let known = self.lists.get(level).filter(same).or(level.checked_sub(1).and_then(|above| self.lists.get(above)).filter(same));
-        let id = known.map(|(_, _, id)| id.clone()).or_else(|| self.doc.add_list(has_numbers)).unwrap_or_default();
+        let known = known.map(|(_, _, id)| id.clone());
+        let is_new = known.is_none();
+        let id = known.or_else(|| self.doc.add_list(has_numbers)).unwrap_or_default();
+        if let Some(number) = number.filter(|number| is_new && *number != 1) {
+            self.doc.begin_list_at(&id, level, number);
+        }
         self.lists.truncate(level);
         self.lists.push((indent, has_numbers, id.clone()));
         id
@@ -554,7 +661,12 @@ impl Reader<'_> {
         if let Some(look) = look {
             p.push(Element::new("w:pPr").add(val("w:pStyle", look)));
         }
-        for part in parts_of(text, &Marks::default()) {
+        for part in parts_of(text, &Marks::default(), &self.names) {
+            if part.is_note {
+                self.notes.push(part.text);
+                p.push(run(&NOTE.to_string(), None));
+                continue;
+            }
             if let Some(address) = &part.picture {
                 match self.picture(address) {
                     Some(picture) => p.push(Element::new("w:r").add(picture)),
@@ -579,19 +691,25 @@ impl Reader<'_> {
                 continue;
             };
             style.children.insert(0, val("w:rStyle", self.doc.need_look("Hyperlink", Kind::Letters)).into());
-            let main = self.doc.main().to_owned();
-            let rel = self.doc.package.relate_outside(&main, "hyperlink", link);
-            let around = Element::new("w:hyperlink").with("xmlns:r", NS_R).with("r:id", rel);
+            let around = Element::new("w:hyperlink");
+            let around = if let Some(place) = link.strip_prefix('#') {
+                around.with("w:anchor", place_name(place))
+            } else {
+                let main = self.doc.main().to_owned();
+                around.with("xmlns:r", NS_R).with("r:id", self.doc.package.relate_outside(&main, "hyperlink", link))
+            };
             p.push(around.add(run(&part.text, Some(style))));
         }
         p
     }
 
     fn picture(&mut self, address: &str) -> Option<Element> {
-        if address.contains("://") {
-            return None;
-        }
-        let bytes = std::fs::read(self.folder?.join(address.replace("%20", " "))).ok()?;
+        let bytes = match address.strip_prefix("data:") {
+            // The whole picture stands in the text.
+            Some(data) => from_base64(data.split_once(";base64,")?.1)?,
+            None if address.contains("://") => return None,
+            None => std::fs::read(self.folder?.join(address.replace("%20", " "))).ok()?,
+        };
         let import = images::import(bytes)?;
         let (width, height) = (import.width as f64 * 0.75, import.height as f64 * 0.75);
         let scale = (451.0 / width).min(480.0 / height).min(1.0);
@@ -642,14 +760,15 @@ fn run(text: &str, style: Option<Element>) -> Element {
     run
 }
 
-/// Takes the signs for bold letters, links and so on out of a text.
-fn parts_of(text: &str, marks: &Marks) -> Vec<Part> {
+/// Takes the signs for bold letters, links and so on out of a text. Some addresses and all notes have
+/// names.
+fn parts_of(text: &str, marks: &Marks, names: &HashMap<String, String>) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
     let mut plain = String::new();
     let mut at = 0;
     let flush = |plain: &mut String, parts: &mut Vec<Part>| {
         if !plain.is_empty() {
-            parts.push(Part { text: std::mem::take(plain), marks: marks.clone(), picture: None });
+            parts.push(Part { text: std::mem::take(plain), marks: marks.clone(), ..Part::default() });
         }
     };
     while at < text.len() {
@@ -668,19 +787,21 @@ fn parts_of(text: &str, marks: &Marks) -> Vec<Part> {
                 if let Some(end) = rest[count..].find(fence) {
                     flush(&mut plain, &mut parts);
                     let code = rest[count..count + end].trim().to_owned();
-                    parts.push(Part { text: code, marks: Marks { code: true, ..marks.clone() }, picture: None });
+                    parts.push(Part { text: code, marks: Marks { code: true, ..marks.clone() }, ..Part::default() });
                     at += count * 2 + end;
                     continue;
                 }
             }
             '!' | '[' => {
                 let start = if c == '!' { 1 } else { 0 };
-                if let Some((words, address, length)) = link_at(&rest[start..]) {
+                if let Some((words, address, length)) = link_at(&rest[start..], names) {
                     flush(&mut plain, &mut parts);
                     if c == '!' {
-                        parts.push(Part { text: words.to_owned(), marks: marks.clone(), picture: Some(address) });
+                        parts.push(Part { text: words.to_owned(), marks: marks.clone(), picture: Some(address), is_note: false });
+                    } else if words.starts_with('^') {
+                        parts.push(Part { text: address, is_note: true, ..Part::default() });
                     } else {
-                        parts.extend(parts_of(words, &Marks { link: Some(address), ..marks.clone() }));
+                        parts.extend(parts_of(words, &Marks { link: Some(address), ..marks.clone() }, names));
                     }
                     at += start + length;
                     continue;
@@ -692,7 +813,7 @@ fn parts_of(text: &str, marks: &Marks) -> Vec<Part> {
                 if let Some(address) = address.filter(|a| a.contains("://") || a.contains('@')) {
                     flush(&mut plain, &mut parts);
                     let link = if address.contains("://") { address.to_owned() } else { format!("mailto:{address}") };
-                    parts.push(Part { text: address.to_owned(), marks: Marks { link: Some(link), ..marks.clone() }, picture: None });
+                    parts.push(Part { text: address.to_owned(), marks: Marks { link: Some(link), ..marks.clone() }, ..Part::default() });
                     at += address.len() + 2;
                     continue;
                 }
@@ -701,11 +822,16 @@ fn parts_of(text: &str, marks: &Marks) -> Vec<Part> {
                 let count = rest.chars().take_while(|own| *own == c).count();
                 // `_` inside of a word is just a letter.
                 let can_open = c != '_' || !before.is_some_and(char::is_alphanumeric);
-                let width = if c == '~' { 2 } else { count.min(3) };
-                if can_open
-                    && count >= width
-                    && let Some(end) = end_of(&rest[width..], c, width)
-                {
+                // Three signs can also be two pairs of which one ends sooner.
+                let widths: &[usize] = match count {
+                    _ if c == '~' => &[2],
+                    1 => &[1],
+                    2 => &[2],
+                    _ => &[3, 1, 2],
+                };
+                let widths = widths.iter().filter(|width| can_open && count >= **width);
+                let found = widths.filter_map(|width| Some((*width, end_of(&rest[*width..], c, *width)?))).next();
+                if let Some((width, end)) = found {
                     flush(&mut plain, &mut parts);
                     let mut inner = marks.clone();
                     match (c, width) {
@@ -714,7 +840,7 @@ fn parts_of(text: &str, marks: &Marks) -> Vec<Part> {
                         (_, 2) => inner.bold = true,
                         _ => (inner.bold, inner.italic) = (true, true),
                     }
-                    parts.extend(parts_of(&rest[width..width + end], &inner));
+                    parts.extend(parts_of(&rest[width..width + end], &inner, names));
                     at += width * 2 + end;
                     continue;
                 }
@@ -765,8 +891,9 @@ fn end_of(text: &str, sign: char, width: usize) -> Option<usize> {
     None
 }
 
-/// Reads `[words](address "title")`: the words, the address, and the length of all of it.
-fn link_at(text: &str) -> Option<(&str, String, usize)> {
+/// Reads `[words](address "title")`, `[words][name]` or `[name]`: the words, the address, and the length
+/// of all of it.
+fn link_at<'a>(text: &'a str, names: &HashMap<String, String>) -> Option<(&'a str, String, usize)> {
     let mut depth = 0;
     let mut end = None;
     let mut skips = false;
@@ -787,7 +914,14 @@ fn link_at(text: &str) -> Option<(&str, String, usize)> {
         }
     }
     let end = end?;
-    let rest = text[end + 1..].strip_prefix('(')?;
+    let words = &text[1..end];
+    let rest = &text[end + 1..];
+    let Some(rest) = rest.strip_prefix('(') else {
+        let name = rest.strip_prefix('[').and_then(|rest| rest.split_once(']')).map(|(name, _)| name);
+        let length = end + 1 + name.map_or(0, |name| name.len() + 2);
+        let name = name.filter(|name| !name.is_empty()).unwrap_or(words);
+        return Some((words, names.get(&name.to_lowercase())?.clone(), length));
+    };
     let mut depth = 1;
     let close = rest.char_indices().find(|(_, c)| {
         depth += match c {
@@ -799,7 +933,7 @@ fn link_at(text: &str) -> Option<(&str, String, usize)> {
     })?;
     let inside = rest[..close.0].trim();
     let address = inside.split([' ', '\n']).next().unwrap_or_default().trim_matches(['<', '>']);
-    Some((&text[1..end], address.to_owned(), end + 2 + close.0 + 1))
+    Some((words, address.to_owned(), end + 2 + close.0 + 1))
 }
 
 #[cfg(test)]
@@ -843,6 +977,28 @@ mod tests {
         assert_eq!(all[2].paragraph.format.list.as_ref().unwrap().1, 1);
         assert_eq!(all[0].paragraph.text(), "one goes on");
         assert_eq!(all[7].paragraph.text(), "\u{2611} done");
+    }
+
+    #[test]
+    fn google_docs_writes_names_and_numbers() {
+        // A picture with one pixel.
+        let picture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let text = format!(
+            "[Second](#second)\n\n3. ## ***One** more* {{#one}}\n\ntext[^1]\n\n4. # Second {{#second}}\n\n![][image1] [here][Place]\n\n[^1]: A \\*note\n\n[image1]: <data:image/png;base64,{picture}>\n[place]: https://a.b/"
+        );
+        let doc = read(&text, None);
+        let all = paragraphs(&doc);
+        let texts: Vec<String> = all.iter().map(|laid| laid.paragraph.text()).collect();
+        assert_eq!(texts, ["Second", "One more", "text\u{FFFC}", "Second", "\u{FFFC} here"]);
+        let signs: Vec<&str> = all.iter().filter_map(|laid| Some(laid.paragraph.sign.as_ref()?.text.as_str())).collect();
+        assert_eq!(signs, ["3.", "4."]);
+        assert_eq!((all[1].paragraph.format.level, all[3].paragraph.format.level), (Some(1), Some(0)));
+        assert!(all[1].paragraph.runs.iter().all(|run| run.style.italic));
+        assert_eq!(all[0].paragraph.runs[0].style.link.as_deref(), Some("#_second"));
+        assert_eq!(all[4].paragraph.things.len(), 1);
+        assert_eq!(all[4].paragraph.runs.last().unwrap().style.link.as_deref(), Some("https://a.b/"));
+        assert!(doc.text(&Story::Note('f', "1".to_owned())).ends_with(" A *note"));
+        assert!(crate::pages::Setter::default().set(&doc, None).places.contains_key("_second"));
     }
 
     #[test]

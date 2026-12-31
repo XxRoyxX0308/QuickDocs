@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Stands for something that is not a letter, such as a picture.
 pub const THING: char = '\u{FFFC}';
-/// Ends a page, or a column.
+/// Ends a page.
 pub const PAGE_END: char = '\u{C}';
+/// Ends a column.
+pub const COLUMN_END: char = '\u{E}';
 
 /// Something around a row of runs, such as a link.
 #[derive(Clone, Debug)]
@@ -73,7 +75,8 @@ impl Piece {
             What::Letters(text) => Cow::Borrowed(text),
             What::Sign(e) => match e.name.as_str() {
                 "w:tab" | "w:ptab" => "\t".into(),
-                "w:br" if matches!(e.attr("w:type"), Some("page" | "column")) => "\u{C}".into(),
+                "w:br" if e.attr("w:type") == Some("page") => "\u{C}".into(),
+                "w:br" if e.attr("w:type") == Some("column") => "\u{E}".into(),
                 "w:br" | "w:cr" => "\n".into(),
                 "w:noBreakHyphen" => "\u{2011}".into(),
                 "w:softHyphen" => "\u{AD}".into(),
@@ -115,7 +118,7 @@ impl Piece {
 fn symbol(e: &Element) -> char {
     let code = e.attr("w:char").and_then(|c| u32::from_str_radix(c, 16).ok());
     let code = code.map(|c| if c < 0x100 { c + 0xF000 } else { c });
-    code.and_then(char::from_u32).map_or(THING, usual_sign)
+    code.and_then(char::from_u32).map_or(THING, |sign| usual_sign(sign, e.attr("w:font").unwrap_or_default()))
 }
 
 /// Whether the things inside of an element belong to the text of the paragraph.

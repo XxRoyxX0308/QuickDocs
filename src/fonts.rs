@@ -1,14 +1,15 @@
 //! Fonts: which one a text gets, and how high its lines are.
 
 use crate::styles::Style;
-use parley::fontique::{Collection, FontWeight, FontWidth};
+use parley::fontique::{Blob, Collection, FontInfoOverride, FontWeight, FontWidth};
 use parley::style::FontFamilyName;
 use parley::{FontContext, FontData, LayoutContext};
 use skrifa::raw::TableProvider;
 use skrifa::{MetadataProvider, string::StringId};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 /// What is needed to set text. Every thread has its own.
 pub struct Tools<B: parley::style::Brush> {
@@ -33,6 +34,16 @@ fn with_fonts<T>(work: impl FnOnce(&mut FontContext) -> T) -> T {
         static FONTS: RefCell<Option<FontContext>> = const { RefCell::new(None) };
     }
     FONTS.with_borrow_mut(|fonts| work(fonts.get_or_insert_with(context)))
+}
+
+/// How many fonts have been added. What is known about names only counts until there is another one.
+static ADDED: AtomicUsize = AtomicUsize::new(0);
+
+/// Adds a font that is not on this computer.
+pub fn add(name: &str, file: Vec<u8>) {
+    let info = FontInfoOverride { family_name: Some(name), ..FontInfoOverride::default() };
+    with_fonts(|fonts| fonts.collection.register_fonts(Blob::new(Arc::new(file)), Some(info)));
+    ADDED.fetch_add(1, Relaxed);
 }
 
 /// The names of all fonts that text can have.
@@ -108,6 +119,10 @@ fn find(fonts: &mut Collection, name: &str) -> Option<Font> {
     let name = name.trim().trim_start_matches('@');
     if fonts.family_id(name).is_some() {
         return Some(Font { family: name.to_owned(), weight: None, width: None });
+    }
+    // Google Docs writes this name for Chinese text in Arial. The font itself is hardly found any more.
+    if name.eq_ignore_ascii_case("Arial Unicode MS") {
+        return find(fonts, "Arial");
     }
     if let Some((family, weight)) = with_weight(name).filter(|found| fonts.family_id(found.0).is_some()) {
         return Some(Font { family: family.to_owned(), weight: Some(weight), width: None });
@@ -221,6 +236,11 @@ impl Reach {
     pub fn times(self, size: f64) -> Reach {
         Reach { above: self.above * size, below: self.below * size }
     }
+
+    /// As far as both of them.
+    pub fn max(self, other: Reach) -> Reach {
+        Reach { above: self.above.max(other.above), below: self.below.max(other.below) }
+    }
 }
 
 /// How high Word makes the lines of a font. It goes by the numbers that Windows has always used, and
@@ -233,6 +253,28 @@ pub fn reach(font: &FontData) -> Reach {
     KNOWN.with_borrow_mut(|known| *known.entry(key).or_insert_with(|| read_reach(font).unwrap_or(Reach::USUAL)))
 }
 
+/// The same for a font without Chinese letters, by its name. Text in such a font keeps the lines of it,
+/// even if its Chinese letters have to come from another font.
+pub fn reach_of_latin(name: &str) -> Option<Reach> {
+    thread_local! {
+        static KNOWN: RefCell<HashMap<String, (usize, Option<Reach>)>> = RefCell::default();
+    }
+    let added = ADDED.load(Relaxed);
+    if let Some((_, known)) = KNOWN.with_borrow(|known| known.get(name).copied()).filter(|known| known.0 == added) {
+        return known;
+    }
+    let own = with_fonts(|fonts| {
+        let found = find(&mut fonts.collection, name)?;
+        let info = fonts.collection.family_by_name(&found.family)?.default_font()?.clone();
+        let data = info.load(Some(&mut fonts.source_cache))?;
+        let file = skrifa::FontRef::from_index(data.as_ref(), info.index()).ok()?;
+        let has_chinese = file.charmap().map('\u{4E2D}').is_some();
+        (!has_chinese).then(|| reach(&FontData::new(data, info.index())))
+    });
+    KNOWN.with_borrow_mut(|known| known.insert(name.to_owned(), (added, own)));
+    own
+}
+
 /// What Word multiplies the lines of Chinese, Japanese and Korean fonts with.
 const ASIAN_ROOM: f64 = 1.3;
 
@@ -243,8 +285,9 @@ fn read_reach(font: &FontData) -> Option<Reach> {
     let (ascent, descent) = (hhea.ascender().to_i16() as f64, -hhea.descender().to_i16() as f64);
     let gap = hhea.line_gap().to_i16() as f64;
     let Ok(os2) = file.os2() else {
-        return Some(Reach { above: ascent / units, below: (descent + gap) / units });
+        return Some(Reach { above: (ascent + gap) / units, below: descent / units });
     };
+    // The gap between lines is above the letters.
     let (mut above, mut below) = (os2.us_win_ascent() as f64, os2.us_win_descent() as f64);
     if above + below <= 0.0 {
         (above, below) = (ascent, descent);
@@ -253,7 +296,7 @@ fn read_reach(font: &FontData) -> Option<Reach> {
     // The fonts for these languages say so with one of these bits.
     let is_asian = os2.ul_code_page_range_1().unwrap_or(0) & (0b1_1111 << 17) != 0;
     let more = if is_asian { 0.0 } else { more };
-    let mut reach = Reach { above: above / units, below: (below + more) / units };
+    let mut reach = Reach { above: (above + more) / units, below: below / units };
     if is_asian {
         let room = (reach.above + reach.below) * (ASIAN_ROOM - 1.0) / 2.0;
         reach = Reach { above: reach.above + room, below: reach.below + room };

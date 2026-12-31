@@ -7,7 +7,7 @@ use crate::drawing::{self, Drawing};
 use crate::edit::{PageChange, TableChange};
 use crate::flow::{self, Spot};
 use crate::images::Import;
-use crate::inline::{PAGE_END, THING};
+use crate::inline::{COLUMN_END, PAGE_END, THING};
 use crate::package::{Package, Problem};
 use crate::pages::{Item, Laid, LineItem, Pages, Setter};
 use crate::styles::{Format, Kind, Style, Underline};
@@ -656,10 +656,20 @@ impl Document {
         let (from, to) = self.typing.range();
         // Without Shift, the arrows go to the ends of what is selected.
         let is_leaving = self.typing.is_selecting() && !keeps_anchor;
+        // The arrows follow what one sees.
+        let cursor = self.typing.cursor;
+        let step = match step {
+            _ if !self.laid(cursor.paragraph).is_some_and(|laid| laid.paragraph.format.is_rtl) => step,
+            Step::Left => Step::Right,
+            Step::Right => Step::Left,
+            Step::WordLeft => Step::WordRight,
+            Step::WordRight => Step::WordLeft,
+            step => step,
+        };
         let spot = match step {
             Step::Left if is_leaving => from,
             Step::Right if is_leaving => to,
-            _ => self.next_spot(self.typing.cursor, step),
+            _ => self.next_spot(cursor, step),
         };
         self.set_cursor(spot, keeps_anchor);
     }
@@ -755,7 +765,7 @@ impl Document {
 
     /// Types text, in place of what is selected. `\n` begins a new paragraph.
     pub fn insert(&mut self, text: &str) {
-        let is_typed = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t' | '\u{b}' | PAGE_END);
+        let is_typed = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t' | '\u{b}' | PAGE_END | COLUMN_END);
         let text: String = text.chars().filter(|c| is_typed(*c)).collect();
         if text.is_empty() {
             return;
@@ -1430,6 +1440,16 @@ mod tests {
         d.go_to_end(false, false);
         d.step(Step::Right, false);
         assert_eq!(d.typing().cursor, Spot::new(2, 17));
+    }
+
+    #[test]
+    fn erasing_takes_one_letter_at_the_start_of_a_line() {
+        let mut d = document(&"\u{6E05}\u{6668}".repeat(60));
+        put(&mut d, 0, 0);
+        d.go_down(1, false);
+        let at = d.typing().cursor.at;
+        d.erase(Step::Left);
+        assert_eq!((d.typing().cursor.at, text(&d).chars().count()), (at - 3, 119));
     }
 
     #[test]

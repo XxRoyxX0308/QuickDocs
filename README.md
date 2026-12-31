@@ -24,8 +24,22 @@ as comments, charts and macros, stays in the file as it was. Files of the other 
 never touched: their text goes into a new file.
 
 Pages follow the rules of Word: lines have the same height, and Chinese text stands on the
-grid of the page. If the fonts are on the computer, pages mostly end in the same places. In
-long or unusual documents some lines may still move to another page.
+grid of the page. If the fonts are on the computer, or in the file, pages mostly end in the
+same places. In long or unusual documents some lines may still move to another page.
+
+## Google Docs
+
+Google Docs has rules of its own for lines and pages. QuickDocs knows them, so that documents
+look the same in both programs.
+
+- From Google Docs: download the document as Word (`.docx`) and open that. The other kinds work
+  as well, but `.odt` files from there have lost page breaks and the height of some lines, and
+  Markdown and plain text have no pages at all.
+- To Google Docs: put the saved `.docx` into Google Drive and open it there.
+
+Google Docs itself shows a Word file a little differently from a document that was made there.
+Paragraphs with space above them move up at the top of a page, for example. QuickDocs writes
+its files so that as little as possible of this can be seen.
 
 ## What it can do
 
@@ -88,7 +102,6 @@ Good to know about `.odt` files, which become a new file:
 
 - Shapes, charts and formulas are lost. The text in shapes stays, below the paragraph
   that they belong to.
-- Headers and footers are the same on all pages, and so are paper and margins.
 - Comments are lost, and changes that wait for a decision are kept as they look.
 
 If a font is not on the computer, QuickDocs says so and shows a similar one. Lines may
@@ -130,7 +143,7 @@ the pages are made from there. This is why nothing gets lost.
 | `doc.rs` | A document and its texts, with undo |
 | `flow.rs`, `inline.rs` | Finding paragraphs, and the letters in them |
 | `typing.rs`, `edit.rs` | Changes to text, and to everything else |
-| `styles.rs`, `lists.rs`, `colors.rs`, `fonts.rs` | How text looks |
+| `styles.rs`, `lists.rs`, `colors.rs`, `fonts.rs`, `embedded.rs` | How text looks, with fonts that are in the file |
 | `words.rs`, `table.rs`, `drawing.rs`, `shapes.rs` | Paragraphs, tables and shapes with everything looked up |
 | `images.rs`, `metafile.rs` | Pictures, and old Windows drawings |
 | `text.rs` | Putting a paragraph into lines |
@@ -139,6 +152,7 @@ the pages are made from there. This is why nothing gets lost.
 | `canvas.rs`, `raster.rs`, `pdf.rs`, `flat.rs` | What to draw on: a picture or a PDF, with fonts for it |
 | `blank.rs` | New documents |
 | `open.rs`, `odt.rs`, `markdown.rs` | Opening files of all kinds |
+| `google.rs` | What documents need to look the same in Google Docs |
 | `export.rs`, `job.rs` | PDF and text, made in the background |
 | `document.rs` | What is open, and everything that can be done with it |
 | `app.rs` | The window |

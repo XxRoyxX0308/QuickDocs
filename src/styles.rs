@@ -2,6 +2,7 @@
 //! such as `Heading 1`, and can be based on another look.
 
 use crate::colors::{Color, Palette};
+use crate::google::{self, Origin};
 use crate::lists::Lists;
 use crate::package::Package;
 use crate::xml::{Element, is_true};
@@ -36,6 +37,10 @@ pub struct Style {
     pub shift: f64,
     /// Extra space between letters in points.
     pub spacing: f64,
+    /// From which size on some letters, such as those of `To`, stand closer together. `None` for never.
+    pub kerning: Option<f64>,
+    /// Letters such as `fi` can become one sign.
+    pub joins_letters: bool,
     pub caps: Caps,
     pub is_hidden: bool,
     /// Where it leads: an address, or `#` and the name of a place in the document.
@@ -61,6 +66,8 @@ impl Default for Style {
             script: Script::Normal,
             shift: 0.0,
             spacing: 0.0,
+            kerning: None,
+            joins_letters: false,
             caps: Caps::None,
             is_hidden: false,
             link: None,
@@ -109,6 +116,8 @@ pub struct Format {
     pub line: Spacing,
     /// No space to neighbors with the same look.
     pub joins_same: bool,
+    /// The space before and after is the usual one of web pages, which first and last paragraphs do not have.
+    pub is_auto: (bool, bool),
     pub keeps_next: bool,
     pub keeps_lines: bool,
     pub starts_page: bool,
@@ -147,6 +156,7 @@ impl Default for Format {
             after: 0.0,
             line: Spacing::Share(1.0),
             joins_same: false,
+            is_auto: (false, false),
             keeps_next: false,
             keeps_lines: false,
             starts_page: false,
@@ -297,16 +307,16 @@ impl Theme {
         Theme { palette, fonts }
     }
 
-    /// Reads a color from an attribute, with the one of the theme if there is no other.
+    /// Reads a color from an attribute. A color of the theme counts more than the one that is written
+    /// next to it, as in Word.
     pub fn color(&self, e: &Element, name: &str) -> Option<Color> {
-        if let Some(color) = e.attr(name).and_then(Color::from_hex) {
-            return Some(color);
-        }
-        let role = match name {
-            "w:fill" => "w:themeFill",
-            _ => "w:themeColor",
+        let own = e.attr(name).and_then(Color::from_hex);
+        let (role, tint, shade) = match name {
+            "w:fill" => ("w:themeFill", "w:themeFillTint", "w:themeFillShade"),
+            _ => ("w:themeColor", "w:themeTint", "w:themeShade"),
         };
-        let name = match e.attr(role)? {
+        let Some(name) = e.attr(role) else { return own };
+        let name = match name {
             "dark1" | "text1" => "dk1",
             "light1" | "background1" => "lt1",
             "dark2" | "text2" => "dk2",
@@ -315,12 +325,13 @@ impl Theme {
             "followedHyperlink" => "folHlink",
             name => name,
         };
-        let color = self.palette.named(name)?;
-        let share = |name: String| e.attr(&name).and_then(|v| u8::from_str_radix(v, 16).ok()).map(|v| v as f32 / 255.0);
-        if let Some(tint) = share(format!("{role}Tint")) {
-            return Some(color.mix(Color::WHITE, 1.0 - tint));
+        let Some(color) = self.palette.named(name) else { return own };
+        let share = |name: &str| e.attr(name).and_then(|v| u8::from_str_radix(v, 16).ok()).map(|v| v as f32 / 255.0);
+        // Word knows best how light or dark these are.
+        if let Some(tint) = share(tint) {
+            return own.or(Some(color.mix(Color::WHITE, 1.0 - tint)));
         }
-        Some(share(format!("{role}Shade")).map_or(color, |shade| color.mix(Color::BLACK, 1.0 - shade)))
+        share(shade).map_or(Some(color), |shade| own.or(Some(color.mix(Color::BLACK, 1.0 - shade))))
     }
 
     /// Reads a line such as `w:top`. `None` if there is no line.
@@ -412,10 +423,18 @@ pub struct Looks {
     pub tab: f64,
     /// Space before and after paragraphs is added up. Otherwise the larger one counts.
     pub adds_space: bool,
+    /// Spaces at the end of a line can be underlined.
+    pub underlines_ends: bool,
     /// The file is made for Word 2013 and later, which do some things in another way.
     pub is_modern: bool,
+    /// The file is made for Word 2007 and before.
+    pub is_old: bool,
     /// Even pages have headers of their own.
     pub has_even_pages: bool,
+    /// The color of the pages, if they are not white.
+    pub paper: Option<Color>,
+    /// Where the document was made. Only what Word has made follows all the rules of Word.
+    pub origin: Origin,
 }
 
 impl Looks {
@@ -432,13 +451,22 @@ impl Looks {
         looks.adds_space = settings
             .and_then(|s| s.at(&["w:compat", "w:doNotUseHTMLParagraphAutoSpacing"]))
             .is_some_and(is_on);
+        looks.underlines_ends = settings.and_then(|s| s.at(&["w:compat", "w:ulTrailSpace"])).is_some_and(is_on);
         let modes = settings.and_then(|s| s.child("w:compat")).into_iter().flat_map(|c| c.all("w:compatSetting"));
         let mode = modes.filter(|m| m.attr("w:name") == Some("compatibilityMode")).find_map(|m| m.number("w:val"));
         looks.is_modern = mode.is_some_and(|mode| mode >= 15.0);
+        looks.is_old = mode.is_none_or(|mode| mode < 14.0);
+        looks.origin = google::origin(package);
         looks.has_even_pages = settings.and_then(|s| s.child("w:evenAndOddHeaders")).is_some_and(is_on);
+        let shows_paper = settings.and_then(|s| s.child("w:displayBackgroundShape")).is_some_and(is_on);
+        let paper = package.xml(main).and_then(|root| root.child("w:background")).filter(|_| shows_paper);
+        looks.paper = paper.and_then(|e| looks.theme.color(e, "w:color")).filter(|color| *color != Color::WHITE);
         let styles = part("styles");
         for e in styles.into_iter().flat_map(|s| s.children.iter()).filter_map(|n| n.element()) {
             looks.add(e);
+        }
+        if looks.usual.is_empty() {
+            looks.usual = looks.named("Normal", Kind::Paragraph).map(|look| look.id.clone()).unwrap_or_default();
         }
         if let Some(defaults) = styles.and_then(|s| s.child("w:docDefaults")) {
             let (mut style, mut format) = looks.start.clone();
@@ -525,6 +553,11 @@ impl Looks {
                 self.paragraph_in(format, ppr, Some(&look.id));
             }
         }
+    }
+
+    /// Whether tables follow the rules of Google Docs.
+    pub fn is_ours(&self) -> bool {
+        self.origin != Origin::Other
     }
 
     /// The letters and the paragraph of a look, or of the usual one if there is no such look. In
@@ -634,6 +667,8 @@ impl Looks {
                     style.shift = val.and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 2.0;
                 }
                 "w:spacing" => style.spacing = val.and_then(length).unwrap_or(0.0),
+                "w:kern" => style.kerning = val.and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).map(|v| v / 2.0),
+                "w14:ligatures" => style.joins_letters = e.attr("w14:val").is_some_and(|val| val != "none"),
                 "w:lang" => {
                     style.language = val.map(str::to_owned).or(style.language.take());
                     style.asian_language =
@@ -758,6 +793,8 @@ impl Looks {
             };
             format.before = gap("w:before", "w:beforeAutospacing", "w:beforeLines").unwrap_or(format.before);
             format.after = gap("w:after", "w:afterAutospacing", "w:afterLines").unwrap_or(format.after);
+            format.is_auto.0 = e.flag("w:beforeAutospacing").unwrap_or(format.is_auto.0);
+            format.is_auto.1 = e.flag("w:afterAutospacing").unwrap_or(format.is_auto.1);
             if let Some(line) = length_of(e, "w:line").map(|line| line.abs()).filter(|line| *line > 0.0) {
                 format.line = match e.attr("w:lineRule") {
                     Some("exact") => Spacing::Exactly(line),
@@ -842,6 +879,21 @@ mod tests {
         assert_eq!(length("12pt"), Some(12.0));
         assert_eq!(length("1in"), Some(72.0));
         assert_eq!(length("wide"), None);
+    }
+
+    #[test]
+    fn colors_of_the_theme_count_more_than_those_next_to_them() {
+        let theme = build(r#"<a:theme><a:themeElements><a:clrScheme><a:accent1><a:srgbClr val="8A5A2B"/></a:accent1></a:clrScheme></a:themeElements></a:theme>"#);
+        let theme = Theme { palette: Palette::new(Some(&theme)), ..Theme::default() };
+        let fill = |about: &str| theme.color(&build(&format!("<w:shd {about}/>")), "w:fill").map(Color::hex);
+        assert_eq!(fill(r#"w:fill="2563A8" w:themeFill="accent1""#).as_deref(), Some("8A5A2B"));
+        // The written one is what Word has made of a light or dark one, or of one that is not there.
+        assert_eq!(fill(r#"w:fill="E8D9C9" w:themeFill="accent1" w:themeFillTint="33""#).as_deref(), Some("E8D9C9"));
+        assert_eq!(fill(r#"w:fill="2563A8" w:themeFill="accent2""#).as_deref(), Some("2563A8"));
+        assert_eq!(fill(r#"w:fill="auto""#), None);
+        let letters = |about: &str| theme.color(&build(&format!("<w:color {about}/>")), "w:val").map(Color::hex);
+        assert_eq!(letters(r#"w:val="404040" w:themeColor="accent1" w:themeTint="BF""#).as_deref(), Some("404040"));
+        assert_eq!(letters(r#"w:themeColor="accent1" w:themeShade="80""#).as_deref(), Some("452D16"));
     }
 
     #[test]

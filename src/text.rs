@@ -3,14 +3,16 @@
 use crate::canvas::{Area, Canvas, Glyph, Letters, Paint};
 use crate::colors::Color;
 use crate::fonts::{self, Reach, Tools};
-use crate::inline::{PAGE_END, THING};
+use crate::google::{Origin, PIXEL};
+use crate::inline::{COLUMN_END, PAGE_END, THING};
 use crate::lists::Suffix;
 use crate::styles::{Align, Caps, Format, Script, Spacing, Style, Tab, TabAlign, Underline};
 use crate::words::{Paragraph, Shown, Sign};
 use parley::editing::{Cursor, Selection};
-use parley::layout::{Alignment, AlignmentOptions, IndentOptions, PositionedLayoutItem};
-use parley::style::{FontFamily, FontStyle, OverflowWrap, StyleProperty, VerticalAlign};
-use parley::{Affinity, BaseDirection, InlineBox, Language, Layout, LayoutContext};
+use parley::layout::{Alignment, AlignmentOptions, BreakReason, IndentOptions, PositionedLayoutItem, YieldData};
+use parley::style::{FontFamily, FontFeature, FontFeatures, FontStyle, OverflowWrap, StyleProperty, VerticalAlign};
+use parley::setting::Tag;
+use parley::{Affinity, BaseDirection, Cluster, InlineBox, Language, Layout, LayoutContext, LineBreakContext};
 use std::cell::RefCell;
 use std::ops::Range;
 use tiny_skia::{FillRule, Transform};
@@ -18,6 +20,8 @@ use tiny_skia::{FillRule, Transform};
 /// What letters are drawn with.
 #[derive(Clone, Debug, PartialEq)]
 struct Ink {
+    /// Decides about the height of lines.
+    size: f32,
     color: Color,
     highlight: Option<Color>,
     link: Option<String>,
@@ -30,11 +34,11 @@ struct Ink {
 impl Default for Ink {
     fn default() -> Ink {
         let underline = Underline::None;
-        Ink { color: Color::BLACK, highlight: None, link: None, underline, is_struck: false, shift: 0.0 }
+        Ink { size: 10.0, color: Color::BLACK, highlight: None, link: None, underline, is_struck: false, shift: 0.0 }
     }
 }
 
-/// Where the cursor can go inside of a paragraph.
+/// Where the cursor can go inside of a paragraph. Left is where the text comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Left,
@@ -56,11 +60,31 @@ pub struct Rules {
     pub tab: f64,
     /// The color behind the text.
     pub paper: Color,
+    /// Where the document was made.
+    pub origin: Origin,
+    /// Lines that fill the whole width can have smaller spaces, so that one more word fits.
+    pub squeezes: bool,
+    /// The end of a paragraph counts in lines that only have a picture. This was so before Word 2013.
+    pub counts_ends: bool,
+    /// Spaces at the end of a line can be underlined.
+    pub underlines_ends: bool,
+    /// The end of a paragraph stands on the new page, if there is only a break before it.
+    pub splits_ends: bool,
 }
 
 impl Default for Rules {
     fn default() -> Rules {
-        Rules { grid: None, letter_grid: 0.0, tab: 36.0, paper: Color::WHITE }
+        Rules {
+            grid: None,
+            letter_grid: 0.0,
+            tab: 36.0,
+            paper: Color::WHITE,
+            origin: Origin::Other,
+            squeezes: false,
+            counts_ends: false,
+            underlines_ends: false,
+            splits_ends: false,
+        }
     }
 }
 
@@ -75,8 +99,16 @@ pub struct Line {
     pub height: f64,
     /// Seen from the top of the line.
     pub baseline: f64,
-    /// What comes after it stands on the next page.
-    pub ends_page: bool,
+    /// The part of the height that is only there because lines stand apart.
+    pub spare: f64,
+    /// What comes after it stands on the next page, or in the next column.
+    pub end: Option<End>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Page,
+    Column,
 }
 
 /// Where the cursor stands.
@@ -98,9 +130,13 @@ pub struct TextLayout {
     sign: Option<(Layout<Ink>, String, f32)>,
     /// What fills the space of a tab, with the number of its box.
     leaders: Vec<(u64, Layout<Ink>, String)>,
+    /// The looks of all tabs.
+    tabs: Vec<Ink>,
     /// How many things it has.
     things: usize,
     end: Reach,
+    /// Underlines go up to the last letter of a line, and not further.
+    trims: bool,
 }
 
 /// The text as it is drawn. It can differ from what was typed, such as in capitals.
@@ -152,15 +188,15 @@ struct Source<'a> {
     tabs: Vec<usize>,
     /// The places of things, with their numbers.
     things: Vec<(usize, usize)>,
-    /// Places after which a new page begins.
-    page_ends: Vec<usize>,
+    /// Places after which a new page or column begins.
+    page_ends: Vec<(usize, End)>,
 }
 
 impl<'a> Source<'a> {
-    fn new(paragraph: &'a Paragraph) -> Source<'a> {
+    fn new(paragraph: &'a Paragraph, splits_ends: bool) -> Source<'a> {
         let mut source = Source::default();
         let last_typed = paragraph.runs.iter().rev().find(|run| !run.typed.is_empty());
-        let ends_with_page = last_typed.is_some_and(|run| run.typed.ends_with(PAGE_END));
+        let ends_with_page = last_typed.is_some_and(|run| run.typed.ends_with([PAGE_END, COLUMN_END]));
         let is_plain = !ends_with_page
             && paragraph.runs.iter().all(|run| {
                 let is_same = matches!(run.shown, Shown::Same | Shown::Thing(_));
@@ -177,7 +213,8 @@ impl<'a> Source<'a> {
                         places.push((typed, source.shown.text.len()));
                         typed += c.len_utf8();
                         // A break at the very end takes the end of the paragraph with it.
-                        source.push_typed(c, &run.style, ends_with_page && typed == whole);
+                        let is_last = ends_with_page && typed == whole;
+                        source.push_typed(c, &run.style, is_last && !(splits_ends && c == PAGE_END));
                     }
                 }
                 Shown::Text(text) => {
@@ -207,8 +244,8 @@ impl<'a> Source<'a> {
                 self.tabs.push(at);
                 self.push(THING, style, false);
             }
-            PAGE_END => {
-                self.page_ends.push(at);
+            PAGE_END | COLUMN_END => {
+                self.page_ends.push((at, if c == PAGE_END { End::Page } else { End::Column }));
                 if !is_last_break {
                     self.push('\n', style, false);
                 }
@@ -225,12 +262,14 @@ impl<'a> Source<'a> {
         let start = self.shown.text.len();
         self.shown.text.push(c);
         let end = self.shown.text.len();
-        let last = self.parts.last_mut().filter(|last| last.range.end == start && std::ptr::eq(last.style, style));
+        let last = self.parts.last_mut().filter(|last| last.range.end == start);
         let was_asian = last.as_ref().is_some_and(|last| last.is_asian);
         // Spaces go with what is before them.
         let is_asian = fonts::is_asian(c) || style.is_asian && fonts::is_shared(c) || c == ' ' && was_asian;
         match last {
-            Some(last) if last.is_asian == is_asian && last.is_small == is_small => last.range.end = end,
+            Some(last) if std::ptr::eq(last.style, style) && last.is_asian == is_asian && last.is_small == is_small => {
+                last.range.end = end;
+            }
             _ => self.parts.push(Part { range: start..end, style, is_asian, is_small }),
         }
     }
@@ -263,31 +302,102 @@ fn size_and_shift(style: &Style, is_small: bool) -> (f64, f64) {
     }
 }
 
-fn properties(tools: &mut Tools<Ink>, style: &Style, is_asian: bool, is_small: bool, rules: &Rules) -> Vec<StyleProperty<'static, Ink>> {
-    let choice = fonts::choose(&mut tools.fonts, style, is_asian);
+fn ink(style: &Style, is_small: bool, rules: &Rules) -> Ink {
     let behind = style.highlight.or(style.fill);
-    let auto = || if behind.unwrap_or(rules.paper).is_light() { Color::BLACK } else { Color::WHITE };
+    // Word only takes white letters if it is really dark behind them.
+    let auto = || if behind.unwrap_or(rules.paper).light() > 62.0 { Color::BLACK } else { Color::WHITE };
     let (size, shift) = size_and_shift(style, is_small);
-    let ink = Ink {
+    Ink {
+        size: size as f32,
         color: style.color.unwrap_or_else(auto),
         highlight: behind,
         link: style.link.clone(),
         underline: style.underline,
         is_struck: style.strike,
         shift: shift as f32,
-    };
+    }
+}
+
+fn properties(tools: &mut Tools<Ink>, style: &Style, is_asian: bool, is_small: bool, rules: &Rules) -> Vec<StyleProperty<'static, Ink>> {
+    let choice = fonts::choose(&mut tools.fonts, style, is_asian);
+    let size = size_and_shift(style, is_small).0;
     let language = if is_asian { &style.asian_language } else { &style.language };
     let spacing = style.spacing + if is_asian { rules.letter_grid } else { 0.0 };
     vec![
         StyleProperty::FontFamily(FontFamily::List(choice.families.into())),
-        StyleProperty::FontSize(size.max(0.5) as f32),
+        StyleProperty::FontSize(width_size(size, rules.origin).max(0.5) as f32),
         StyleProperty::FontWeight(choice.weight),
         StyleProperty::FontWidth(choice.width),
         StyleProperty::FontStyle(if style.italic { FontStyle::Italic } else { FontStyle::Normal }),
         StyleProperty::Locale(language.as_deref().and_then(|l| Language::parse(l).ok())),
-        StyleProperty::Brush(ink),
+        StyleProperty::Brush(ink(style, is_small, rules)),
         StyleProperty::LetterSpacing(spacing as f32),
+        StyleProperty::FontFeatures(features(style.kerning.is_some_and(|from| size >= from), style.joins_letters)),
     ]
+}
+
+/// The size that decides how wide letters are. Google Docs cuts it off after some digits.
+fn width_size(size: f64, origin: Origin) -> f64 {
+    const STEP: f64 = PIXEL / 64.0;
+    if origin == Origin::Other { size } else { (size / STEP + 1e-6).floor() * STEP }
+}
+
+/// What letters do to each other.
+fn features(has_kerning: bool, joins_letters: bool) -> FontFeatures<'static> {
+    let one = |name: &[u8; 4], is_on: bool| FontFeature::new(Tag::new(name), is_on as u16);
+    FontFeatures::List(vec![one(b"kern", has_kerning), one(b"liga", joins_letters), one(b"clig", joins_letters)].into())
+}
+
+/// Where a new line can begin in documents that were made in Google Docs, if this is not as usual: in
+/// Latin text only after spaces, but even before some signs of Chinese text.
+fn google_break(around: LineBreakContext) -> Option<bool> {
+    let (a, b) = (around.before, around.after);
+    if [a, b].iter().any(|c| c.is_whitespace() || *c == THING) {
+        return None;
+    }
+    // The signs are comma, colon, semicolon and wave, and then comma, period and bracket.
+    match (fonts::is_asian(a), fonts::is_asian(b)) {
+        (false, false) => (!a.is_alphanumeric() || !b.is_alphanumeric()).then_some(false),
+        (_, true) if "\u{FF0C}\u{FF1A}\u{FF1B}\u{FF5E}".contains(b) => Some(true),
+        (false, true) if a.is_alphanumeric() && "\u{3001}\u{3002}\u{FF09}".contains(b) => Some(true),
+        (true, false) if !b.is_alphanumeric() && !",.:;!?)]}%'\"\u{2019}\u{201C}\u{201D}".contains(b) => Some(true),
+        _ => None,
+    }
+}
+
+/// The same for Word, which leaves addresses and words like "and/or" in one piece, but not numbers with
+/// hyphens.
+fn word_break(around: LineBreakContext) -> Option<bool> {
+    let (a, b) = (around.before, around.after);
+    if [a, b].iter().any(|c| c.is_whitespace() || *c == THING || fonts::is_asian(*c)) {
+        return None;
+    }
+    let is_inside = around.before_before.is_some_and(char::is_alphanumeric);
+    match a {
+        '/' | '?' | '!' | '}' | '|' => Some(false),
+        '-' if is_inside && b.is_ascii_digit() => Some(true),
+        _ => None,
+    }
+}
+
+/// How Google Docs treats the spots between letters. It puts words into lines one by one, so spaces do
+/// not come closer to letters.
+fn google_spots(text: &str, origin: Origin) -> Vec<(Range<usize>, StyleProperty<'static, Ink>)> {
+    let mut spots = Vec::new();
+    if origin == Origin::Other {
+        return spots;
+    }
+    for ((at, a), b) in text.char_indices().zip(text.chars().skip(1)) {
+        let range = at..at + a.len_utf8();
+        if (a == ' ') != (b == ' ') {
+            // Small letters hardly move at spaces, and every spot costs some time.
+            let space = if a == ' ' { range } else { range.end..range.end + 1 };
+            if !(a.is_lowercase() || b.is_lowercase()) {
+                spots.push((space, StyleProperty::FontFeatures(features(false, false))));
+            }
+        }
+    }
+    spots
 }
 
 /// A single line in one style, such as the number of a list.
@@ -303,12 +413,57 @@ fn set_line(tools: &mut Tools<Ink>, text: &str, style: &Style, rules: &Rules) ->
     layout
 }
 
+/// How far the letters of a run reach. The style is only given for Chinese letters.
+fn reach_in(run: &parley::Run<Ink>, asian: Option<&Style>, size: f64) -> Reach {
+    let named = asian.and_then(|style| fonts::reach_of_latin(style.asian.as_deref()?));
+    named.unwrap_or_else(|| fonts::reach(run.font())).times(size)
+}
+
+/// The same for the sign of a list. Its font counts, even if the sign itself comes from another one.
+fn sign_reach(tools: &mut Tools<Ink>, sign: &Sign, rules: &Rules) -> Reach {
+    let sample = sign.text.chars().next().unwrap_or('1');
+    let named = sign.style.latin.as_deref().filter(|_| !fonts::is_asian(sample)).and_then(fonts::reach_of_latin);
+    named.map_or_else(|| reach_of(tools, &sign.style, sample, rules), |named| named.times(sign.style.size))
+}
+
+/// How high the letters of a paragraph can be before anything is said about spacing.
+pub fn natural_height(paragraph: &Paragraph) -> f64 {
+    let source = Source::new(paragraph, false);
+    with_tools(|tools| natural_of(tools, &source, paragraph))
+}
+
+fn natural_of(tools: &mut Tools<Ink>, source: &Source, paragraph: &Paragraph) -> f64 {
+    let rules = Rules::default();
+    let mut most = Reach { above: 0.0, below: 0.0 };
+    for part in &source.parts {
+        let letters = &source.shown.text[part.range.clone()];
+        let Some(sample) = letters.chars().find(|c| !c.is_whitespace() && *c != THING) else { continue };
+        let own = reach_of(tools, part.style, if part.is_asian { '\u{4E2D}' } else { sample }, &rules);
+        most = most.max(own);
+    }
+    if most.above == 0.0 {
+        most = reach_of(tools, &paragraph.end, 'x', &rules);
+    }
+    most.above + most.below
+}
+
+/// The size of the largest letters in a paragraph.
+pub fn largest(paragraph: &Paragraph) -> f64 {
+    let runs = paragraph.runs.iter().filter(|run| run.typed.contains(|c: char| !c.is_whitespace() && c != THING));
+    let most = runs.map(|run| run.style.size).fold(0.0, f64::max);
+    if most > 0.0 { most } else { paragraph.end.size }
+}
+
 /// How far a line reaches in this style, if it has no letters.
-fn reach_of(tools: &mut Tools<Ink>, style: &Style, rules: &Rules) -> Reach {
-    let sample = if style.is_asian { "\u{4E2D}" } else { "x" };
-    let layout = set_line(tools, sample, style, rules);
+fn end_reach(tools: &mut Tools<Ink>, style: &Style, rules: &Rules) -> Reach {
+    reach_of(tools, style, if style.is_asian { '\u{4E2D}' } else { 'x' }, rules)
+}
+
+fn reach_of(tools: &mut Tools<Ink>, style: &Style, sample: char, rules: &Rules) -> Reach {
+    let layout = set_line(tools, &sample.to_string(), style, rules);
     let run = layout.lines().next().and_then(|line| line.runs().next());
-    run.map_or(Reach { above: 9.0, below: 3.0 }, |run| fonts::reach(run.font()).times(run.font_size() as f64))
+    let size = size_and_shift(style, false).0;
+    run.map_or(Reach { above: 9.0, below: 3.0 }, |run| reach_in(&run, fonts::is_asian(sample).then_some(style), size))
 }
 
 impl TextLayout {
@@ -356,16 +511,17 @@ impl TextLayout {
     pub fn draw(&self, canvas: &mut dyn Canvas, index: usize, at: Transform) {
         let (Some(line), Some(own)) = (self.layout.get(index), self.lines.get(index)) else { return };
         let place = at.pre_translate(0.0, own.baseline as f32);
-        draw_highlights(canvas, &line, place, own);
+        draw_highlights(canvas, &line, &self.tabs, place, own);
         if index == 0
             && let Some((layout, text, x)) = &self.sign
             && let Some(sign) = layout.get(0)
         {
-            draw_line(canvas, &sign, text, place.pre_translate(*x, 0.0), own);
+            draw_line(canvas, &sign, (text, &[]), f32::MAX, place.pre_translate(*x, 0.0), own);
         }
         // An empty paragraph has a space in its line, which is not a part of the text.
         if !self.text.text.is_empty() {
-            draw_line(canvas, &line, &self.text.text, place, own);
+            let end = if self.trims { end_of_letters(&line, &self.text.text) } else { f32::MAX };
+            draw_line(canvas, &line, (&self.text.text, &self.tabs), end, place, own);
         }
         for item in line.items() {
             let PositionedLayoutItem::InlineBox(tab) = item else { continue };
@@ -375,7 +531,7 @@ impl TextLayout {
             {
                 // The dots of several lines stand below each other.
                 let x = tab.x + tab.width - layout.full_width();
-                draw_line(canvas, &dots, text, place.pre_translate(x, 0.0), own);
+                draw_line(canvas, &dots, (text, &[]), f32::MAX, place.pre_translate(x, 0.0), own);
             }
         }
     }
@@ -457,17 +613,19 @@ impl TextLayout {
         }
         // Some letters are not shown, and places next to them look the same.
         for _ in 0..64 {
+            let index = cursor.index();
+            let letter = |at: usize| Some(Cluster::from_byte_index(layout, at)?.text_range());
             let next = match step {
-                Step::Left => cursor.previous_visual(layout),
-                Step::Right => cursor.next_visual(layout),
-                Step::WordLeft => cursor.previous_logical_word(layout),
-                _ => cursor.next_logical_word(layout),
+                Step::Left => index.checked_sub(1).and_then(letter).map_or(index, |range| range.start),
+                Step::Right => letter(index).map_or(index, |range| range.end),
+                Step::WordLeft => cursor.previous_logical_word(layout).index(),
+                _ => cursor.next_logical_word(layout).index(),
             };
-            if next.index() == cursor.index() {
+            if next == index {
                 break;
             }
-            cursor = next;
-            let to = self.text.to_typed(cursor.index());
+            cursor = Cursor::from_byte_index(layout, next, Affinity::Downstream);
+            let to = self.text.to_typed(next);
             if to != at {
                 return Some(to);
             }
@@ -503,13 +661,14 @@ impl TextLayout {
 }
 
 fn set(tools: &mut Tools<Ink>, paragraph: &Paragraph, width: f64, rules: &Rules, room: Option<Room>) -> TextLayout {
-    let source = Source::new(paragraph);
+    let source = Source::new(paragraph, rules.splits_ends);
     let format = &paragraph.format;
     let first = paragraph.first_style();
     let own_indent = format.first_letters.map_or(format.first, |letters| letters * first.size);
     // Something has to fit, however large the distances are.
     let left = format.left.min(width - 10.0).max(-width);
-    let inner = (width - left - format.right.min(width / 2.0)).max(10.0);
+    let inner = width - left - format.right;
+    let inner = if inner < 10.0 { (width - left).max(10.0) } else { inner };
 
     let mut indent = own_indent;
     let sign = paragraph.sign.as_ref().filter(|sign| !sign.text.is_empty()).map(|sign| {
@@ -527,6 +686,7 @@ fn set(tools: &mut Tools<Ink>, paragraph: &Paragraph, width: f64, rules: &Rules,
     let base = properties(tools, first, first.is_asian, false, rules);
     let direction = if format.is_rtl { BaseDirection::Rtl } else { BaseDirection::Ltr };
     let mut spaces = spaces_between(&source, &paragraph.format);
+    let spots = google_spots(text, rules.origin);
     let build = |tools: &mut Tools<Ink>, spaces: &[(Range<usize>, f32)]| {
         let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, text, 1.0, false);
         base.iter().for_each(|property| builder.push_default(property.clone()));
@@ -537,7 +697,15 @@ fn set(tools: &mut Tools<Ink>, paragraph: &Paragraph, width: f64, rules: &Rules,
         for (range, space) in spaces {
             builder.push(StyleProperty::LetterSpacing(*space), range.clone());
         }
+        for (range, property) in &spots {
+            builder.push(property.clone(), range.clone());
+        }
         builder.set_base_direction(direction);
+        match rules.origin {
+            Origin::Google => builder.set_line_break_override(Some(&google_break)),
+            Origin::Other => builder.set_line_break_override(Some(&word_break)),
+            Origin::Here => {}
+        }
         let new = |id: u64, index: usize, width: f32| InlineBox {
             id,
             index,
@@ -565,16 +733,19 @@ fn set(tools: &mut Tools<Ink>, paragraph: &Paragraph, width: f64, rules: &Rules,
         Align::Justify => Alignment::Justify,
     };
     let bounds = Bounds { left, inner, hanging: own_indent < 0.0 };
-    let usual = reach_of(tools, first, rules);
+    let usual = end_reach(tools, first, rules);
     let usual = line_height(usual.above + usual.below, format.line, format.on_grid.then_some(rules.grid).flatten());
     let around = room.map(|room| Around { room, left, inner, usual });
     if !source.tabs.is_empty() {
         set_tabs(&mut layout, &format.tabs, &source.tabs, &bounds, rules.tab, text);
     }
     layout.set_alignment(align, AlignmentOptions::default());
-    let mut gaps = break_lines(&mut layout, &bounds, around.as_ref(), format.hangs, text);
-    if align == Alignment::Justify && source.tabs.is_empty() {
-        let more = spread(&layout, text);
+    let is_even = align == Alignment::Justify;
+    let free = if is_even && rules.squeezes && !format.is_rtl { spaces_of(&mut layout, text) } else { Vec::new() };
+    let (mut gaps, squeezed) = break_lines(&mut layout, &bounds, around.as_ref(), format.hangs, text, &free);
+    if is_even {
+        let mut more = if source.tabs.is_empty() { spread(&layout, text, &squeezed) } else { Vec::new() };
+        more.extend(squeezed.into_iter().flat_map(|(_, spaces)| spaces));
         if !more.is_empty() {
             for (place, more) in more {
                 match spaces.iter_mut().find(|(range, _)| *range == place) {
@@ -586,15 +757,36 @@ fn set(tools: &mut Tools<Ink>, paragraph: &Paragraph, width: f64, rules: &Rules,
                 }
             }
             layout = build(tools, &spaces);
+            if !source.tabs.is_empty() {
+                set_tabs(&mut layout, &format.tabs, &source.tabs, &bounds, rules.tab, text);
+            }
             layout.set_alignment(align, AlignmentOptions::default());
-            gaps = break_lines(&mut layout, &bounds, around.as_ref(), format.hangs, text);
+            (gaps, _) = break_lines(&mut layout, &bounds, around.as_ref(), format.hangs, text, &[]);
         }
     }
     let leaders = leaders(tools, &layout, &source, &format.tabs, &bounds, rules);
-    let end = reach_of(tools, &paragraph.end, rules);
-    let lines = place_lines(&layout, &source, paragraph, rules, end, &gaps);
+    let end = end_reach(tools, &paragraph.end, rules);
+    let start = paragraph.sign.as_ref().filter(|_| sign.is_some()).map(|sign| sign_reach(tools, sign, rules));
+    // The line of a horizontal rule is as high as letters would be there.
+    let is_rule = |run: &&crate::words::Run| matches!(run.shown, Shown::Thing(index) if paragraph.things[index].is_rule);
+    let rule = paragraph.runs.iter().find(is_rule).map(|run| end_reach(tools, &run.style, rules));
+    let picture = |index: usize| {
+        let is_own = |run: &&crate::words::Run| matches!(run.shown, Shown::Thing(own) if own == index);
+        let run = paragraph.runs.iter().find(is_own).filter(|_| !paragraph.things[index].is_rule)?;
+        let own = end_reach(tools, &run.style, rules);
+        Some(if rules.counts_ends { own.max(end) } else { own })
+    };
+    let pictures = (0..paragraph.things.len()).map(picture).collect();
+    let reaches = Reaches { start, end: rule.unwrap_or(end), pictures };
+    let mut lines = place_lines(&layout, &source, paragraph, rules, &reaches, &gaps);
+    if let (Origin::Google, Spacing::Share(share)) = (rules.origin, format.line) {
+        let height = natural_of(tools, &source, paragraph) * share / largest(paragraph);
+        even_lines(&mut lines, &layout, &source, paragraph, height);
+    }
     let things = source.things.len();
-    TextLayout { layout, text: source.shown, lines, sign, leaders, things, end }
+    let trims = !rules.underlines_ends && !format.is_rtl;
+    let tabs = source.tabs.iter().filter_map(|at| source.style_at(*at)).map(|part| ink(part.style, false, rules)).collect();
+    TextLayout { layout, text: source.shown, lines, sign, leaders, tabs, things, end, trims }
 }
 
 fn own_space(part: &Part, rules: &Rules) -> f32 {
@@ -644,17 +836,55 @@ fn place_sign(tools: &mut Tools<Ink>, sign: &Sign, at: f64, paragraph: &Paragrap
 /// Commas and full stops that may stand in the margin.
 const HANGING: &str = "\u{3001}\u{3002}\u{FF0C}\u{FF0E}";
 
+/// How much smaller spaces can get, so that one more word fits into a line. Word does so since 2013,
+/// but only if they would get wider by about twice as much otherwise.
+const SQUEEZE: f32 = 0.25;
+const WIDEN: f32 = 1.9;
+
+/// A space in a text: the bytes, where it begins if everything was one line, and how wide it is. Tabs
+/// and pictures are in here as well, but have no width.
+struct Space {
+    range: Range<usize>,
+    from: f32,
+    width: f32,
+}
+
+fn spaces_of(layout: &mut Layout<Ink>, text: &str) -> Vec<Space> {
+    layout.break_all_lines(None);
+    let mut from = 0.0;
+    let mut spaces = Vec::new();
+    for run in layout.lines().flat_map(|line| line.runs().collect::<Vec<_>>()) {
+        for cluster in run.clusters() {
+            let (range, width) = (cluster.text_range(), cluster.advance());
+            match text.get(range.clone()) {
+                Some(" ") => spaces.push(Space { range, from, width }),
+                Some(own) if own.starts_with(THING) => spaces.push(Space { range, from, width: 0.0 }),
+                _ => {}
+            }
+            from += width;
+        }
+    }
+    spaces
+}
+
+/// Lines with smaller spaces: their numbers, and how much each space of them changes.
+type Squeezed = Vec<(usize, Vec<(Range<usize>, f32)>)>;
+
 /// Breaks the text into lines. Returns how much space there is above each of them, because things
-/// that the text flows around leave no room.
-fn break_lines(layout: &mut Layout<Ink>, bounds: &Bounds, around: Option<&Around>, hangs: bool, text: &str) -> Vec<f64> {
+/// that the text flows around leave no room. The spaces are only given if they can get smaller.
+fn break_lines(layout: &mut Layout<Ink>, bounds: &Bounds, around: Option<&Around>, hangs: bool, text: &str, spaces: &[Space]) -> (Vec<f64>, Squeezed) {
     // Lines that are a bit longer, for a comma in the margin.
     let mut longer: Vec<(usize, f32)> = Vec::new();
     loop {
         let mut gaps = Vec::new();
+        let mut squeezed = Vec::new();
         let mut top = 0.0;
+        // Where the line begins if everything was one line.
+        let mut from = 0.0;
         let most = longer.iter().map(|(_, more)| *more).fold(0.0, f32::max);
         let mut breaker = layout.break_lines();
-        breaker.state_mut().set_layout_max_advance((bounds.left.abs() + bounds.inner) as f32 + most);
+        let most = (bounds.left.abs() + bounds.inner) as f32 + most;
+        breaker.state_mut().set_layout_max_advance(if spaces.is_empty() { most } else { most * (1.0 + SQUEEZE) });
         for index in 0.. {
             let mut gap = 0.0;
             let (mut x, mut width) = (bounds.left, bounds.inner);
@@ -670,13 +900,61 @@ fn break_lines(layout: &mut Layout<Ink>, bounds: &Bounds, around: Option<&Around
                     }
                     gap += 4.0;
                 }
+                // The line begins right below what was in its way.
+                while gap > 0.0 && (around.room)(top + gap - 0.25, around.usual).is_some_and(|(_, room)| room >= 36.0) {
+                    gap -= 0.25;
+                }
             }
             let more = longer.iter().find(|(line, _)| *line == index).map_or(0.0, |(_, more)| *more);
+            let width = width as f32 + more;
             let state = breaker.state_mut();
             state.set_line_x(x as f32);
-            state.set_line_max_advance(width as f32 + more);
-            if breaker.break_next().is_none() {
-                break;
+            state.set_line_max_advance(width);
+            let Some(end) = breaker.break_next() else { break };
+            if let (YieldData::LineBreak(line), false) = (end, spaces.is_empty()) {
+                let mut advance = line.metrics.advance;
+                // Only what is behind a tab can move.
+                let inside = |to: f32| {
+                    let place = |at: f32| spaces.partition_point(|space| space.from + space.width / 2.0 < at);
+                    let own = &spaces[place(from)..place(to + 0.05)];
+                    let start = own.iter().rposition(|space| space.width == 0.0).map_or(0, |tab| tab + 1);
+                    own[start..].iter()
+                };
+                let sum = |to: f32| inside(to).map(|space| space.width).sum::<f32>();
+                let free = sum(from + advance);
+                if line.reason == BreakReason::Regular && free > 0.0 {
+                    let own = advance - line.metrics.hanging_advance;
+                    let wider = (width - line.metrics.indent - own) / sum(from + own).max(0.1);
+                    // Tries again with more room, and then with less, until only one more word fits.
+                    let mut most = width + free * SQUEEZE;
+                    let mut more = None;
+                    loop {
+                        breaker.revert();
+                        breaker.state_mut().set_line_max_advance(most);
+                        let Some(YieldData::LineBreak(line)) = breaker.break_next() else { break };
+                        if line.metrics.advance < advance + 0.05 {
+                            break;
+                        }
+                        most = line.metrics.indent + line.metrics.advance - line.metrics.hanging_advance - 0.05;
+                        more = Some(line.metrics);
+                    }
+                    let changes = more.and_then(|more| {
+                        let own = more.advance - more.hanging_advance;
+                        let over = own - (width - more.indent) + 0.05;
+                        let smaller = over / sum(from + own).max(0.1);
+                        let changes = || inside(from + own).map(|space| (space.range.clone(), -smaller * space.width));
+                        (smaller <= SQUEEZE.min(wider / WIDEN)).then(|| (more.advance, changes().collect::<Vec<_>>()))
+                    });
+                    let mut own = width;
+                    if let Some((longer, changes)) = changes {
+                        (advance, own) = (longer, most + 0.1);
+                        squeezed.push((index, changes));
+                    }
+                    breaker.revert();
+                    breaker.state_mut().set_line_max_advance(own);
+                    breaker.break_next();
+                }
+                from += advance;
             }
             top += gap + around.map_or(0.0, |around| around.usual);
             gaps.push(gap);
@@ -685,7 +963,7 @@ fn break_lines(layout: &mut Layout<Ink>, bounds: &Bounds, around: Option<&Around
         let new = hangs.then(|| next_hanging(layout, text, &longer)).flatten();
         match new {
             Some(new) => longer.push(new),
-            None => return gaps,
+            None => return (gaps, squeezed),
         }
     }
 }
@@ -738,12 +1016,13 @@ fn spaces_between(source: &Source, format: &Format) -> Vec<(Range<usize>, f32)> 
 
 /// Lines that fill the whole width have wider spaces. Chinese has no spaces, so there all letters
 /// move apart. Returns the letters that need more space behind them, and how much.
-fn spread(layout: &Layout<Ink>, text: &str) -> Vec<(Range<usize>, f32)> {
+fn spread(layout: &Layout<Ink>, text: &str, squeezed: &Squeezed) -> Vec<(Range<usize>, f32)> {
     let mut found = Vec::new();
-    for line in layout.lines().take(layout.len().max(1) - 1) {
+    for (index, line) in layout.lines().take(layout.len().max(1) - 1).enumerate() {
         let start = line.text_range().start;
         let own = &text[line.text_range()];
-        if own.ends_with('\n') || !own.contains(fonts::is_asian) {
+        let is_done = squeezed.iter().any(|(line, _)| *line == index);
+        if is_done || own.ends_with('\n') || !own.contains(fonts::is_asian) {
             continue;
         }
         let own = own.trim_end_matches(' ');
@@ -849,7 +1128,17 @@ fn line_height(natural: f64, spacing: Spacing, grid: Option<f64>) -> f64 {
     }
 }
 
-fn place_lines(layout: &Layout<Ink>, source: &Source, paragraph: &Paragraph, rules: &Rules, end: Reach, gaps: &[f64]) -> Vec<Line> {
+/// How far things reach that are not letters of a line.
+struct Reaches {
+    /// The sign of a list, in the first line.
+    start: Option<Reach>,
+    /// The end of the paragraph.
+    end: Reach,
+    /// The letters that would stand where the pictures are. `None` for horizontal rules.
+    pictures: Vec<Option<Reach>>,
+}
+
+fn place_lines(layout: &Layout<Ink>, source: &Source, paragraph: &Paragraph, rules: &Rules, reaches: &Reaches, gaps: &[f64]) -> Vec<Line> {
     let grid = rules.grid.filter(|_| paragraph.format.on_grid);
     let spacing = paragraph.format.line;
     let mut lines = Vec::new();
@@ -857,31 +1146,40 @@ fn place_lines(layout: &Layout<Ink>, source: &Source, paragraph: &Paragraph, rul
     let count = layout.len();
     for (index, line) in layout.lines().enumerate() {
         let mut reach = Reach { above: 0.0, below: 0.0 };
-        let mut add = |own: Reach| {
-            reach = Reach { above: reach.above.max(own.above), below: reach.below.max(own.below) };
-        };
         let mut thing = 0.0_f64;
+        let mut picture = None;
         let mut has_letters = false;
         for item in line.items() {
             match item {
                 PositionedLayoutItem::GlyphRun(run) => {
-                    let own = fonts::reach(run.run().font()).times(run.run().font_size() as f64);
+                    let part = source.style_at(run.run().text_range().start);
+                    let size = run.style().brush.size as f64;
+                    let own = reach_in(run.run(), part.filter(|part| part.is_asian).map(|part| part.style), size);
                     let shift = run.style().brush.shift as f64;
-                    add(Reach { above: own.above + shift, below: own.below - shift });
+                    reach = reach.max(Reach { above: own.above + shift, below: own.below - shift });
                     has_letters = true;
                 }
                 PositionedLayoutItem::InlineBox(own) if own.id < TABS => {
                     thing = thing.max(paragraph.things[own.id as usize].height);
+                    picture = reaches.pictures[own.id as usize].map(|own: Reach| own.max(picture.unwrap_or(own)));
                 }
                 PositionedLayoutItem::InlineBox(_) => {}
             }
         }
         // The end of the paragraph counts as well, but only if there is nothing else.
         if !has_letters || source.shown.text.is_empty() {
-            reach = end;
+            // Word has no room for letters below pictures that are alone in a line, but Google Docs has.
+            // Things that are as small as letters, such as check boxes, stand where letters would.
+            let alone = picture.filter(|own| rules.origin == Origin::Other && thing > own.above);
+            reach = alone.map_or(reaches.end, |own| Reach { above: own.above + own.below, below: 0.0 });
+        }
+        // So does the sign of a list.
+        if let Some(start) = reaches.start.filter(|_| index == 0) {
+            reach = reach.max(start);
         }
         let natural = reach.above + reach.below;
         let mut height = line_height(natural, spacing, grid);
+        let mut spare = (height - natural).max(0.0);
         let mut baseline = match spacing {
             // Most of a fixed height is above the letters.
             Spacing::Exactly(_) => height * 0.8,
@@ -892,18 +1190,68 @@ fn place_lines(layout: &Layout<Ink>, source: &Source, paragraph: &Paragraph, rul
             Spacing::AtLeast(_) => height - reach.below - if grid.is_some() { (height - natural) / 2.0 } else { 0.0 },
         };
         if thing > baseline && !matches!(spacing, Spacing::Exactly(_)) {
-            height += thing - baseline;
-            baseline = thing;
+            // Below a picture is the room for the letters, and that of wider lines. Lines do not get
+            // wider by the height of the picture.
+            let is_free = matches!(spacing, Spacing::Share(_)) && grid.is_none();
+            let above = if is_free && rules.origin != Origin::Other { google_height(thing) } else { thing };
+            height = above + if is_free { reach.below + height - natural } else { height - baseline };
+            (baseline, spare) = (above, if is_free { spare } else { 0.0 });
         }
         top += gaps.get(index).copied().unwrap_or(0.0);
         let range = line.text_range();
         let is_last = index + 1 == count;
-        let ends_page = source.page_ends.iter().any(|at| range.contains(at) || is_last && *at >= range.end);
-        lines.push(Line { top, height, baseline, ends_page });
+        let mut ends = source.page_ends.iter().filter(|(at, _)| range.contains(at) || is_last && *at >= range.end);
+        lines.push(Line { top, height, baseline, spare, end: ends.next().map(|(_, end)| *end) });
         top += height;
     }
     lines
 }
+
+/// Google Docs gives lines the same height in all fonts: only the size of the letters counts. The
+/// height is the one for one point of it.
+fn even_lines(lines: &mut [Line], layout: &Layout<Ink>, source: &Source, paragraph: &Paragraph, height: f64) {
+    let mut moved = 0.0;
+    for (index, (own, line)) in lines.iter_mut().zip(layout.lines()).enumerate() {
+        let mut size = 0.0_f64;
+        let mut thing = 0.0_f64;
+        for item in line.items() {
+            match item {
+                PositionedLayoutItem::GlyphRun(run) => {
+                    let letters = source.shown.text.get(run.run().text_range()).unwrap_or_default();
+                    let has_letters = letters.contains(|c: char| !c.is_whitespace());
+                    size = size.max(if has_letters { run.style().brush.size as f64 } else { 0.0 });
+                }
+                PositionedLayoutItem::InlineBox(own) if own.id < TABS => thing = thing.max(paragraph.things[own.id as usize].height),
+                PositionedLayoutItem::InlineBox(_) => {}
+            }
+        }
+        if size == 0.0 {
+            let part = source.style_at(line.text_range().start).filter(|_| thing == 0.0 && !source.shown.text.is_empty());
+            size = part.map_or(paragraph.end.size, |part| part.style.size);
+        }
+        let sign = paragraph.sign.as_ref().filter(|_| index == 0);
+        let size = sign.map_or(size, |sign| size.max(sign.style.size));
+        let was = own.height;
+        own.top += moved;
+        own.height = (height * size / PIXEL).round() * PIXEL;
+        own.baseline = GOOGLE_BASELINE * size;
+        own.spare = 0.0;
+        if thing > 0.0 {
+            let more = (google_height(thing) - own.baseline).max(0.0);
+            own.height = ((own.height + more) / PIXEL).round() * PIXEL;
+            own.baseline += more;
+        }
+        moved += own.height - was;
+    }
+}
+
+/// Pictures in a line of Google Docs have some room above them.
+fn google_height(picture: f64) -> f64 {
+    ((picture / PIXEL).round() + 2.0) * PIXEL
+}
+
+/// How far below the top of a line the letters stand in Google Docs, for one point of their size.
+const GOOGLE_BASELINE: f64 = 0.96;
 
 // ---- Drawing ----
 
@@ -924,23 +1272,53 @@ struct Bar {
     size: f32,
 }
 
-/// The bars that a line needs. The largest letters decide about those that touch each other.
-fn bars(line: &parley::Line<Ink>, pick: impl Fn(&Ink) -> Option<(Color, Underline)>) -> Vec<Bar> {
+/// Where the last letter of a line ends that is not a space.
+fn end_of_letters(line: &parley::Line<Ink>, text: &str) -> f32 {
+    let mut end = f32::MIN;
+    for item in line.items() {
+        match item {
+            PositionedLayoutItem::GlyphRun(run) => {
+                let mut ranges = glyph_ranges(&run);
+                for glyph in run.positioned_glyphs() {
+                    if text.get(ranges.next().unwrap_or(0..0)) != Some(" ") {
+                        end = end.max(glyph.x + glyph.advance);
+                    }
+                }
+            }
+            PositionedLayoutItem::InlineBox(own) => end = end.max(own.x + own.width),
+        }
+    }
+    end
+}
+
+/// The bars that a line needs, up to a place at its end. The largest letters decide about those that
+/// touch each other.
+fn bars(line: &parley::Line<Ink>, tabs: &[Ink], end: f32, pick: impl Fn(&Ink) -> Option<(Color, Underline)>) -> Vec<Bar> {
     let mut bars: Vec<Bar> = Vec::new();
     // Where the bars that touch each other begin.
     let mut first = None;
     for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(run) = item else { continue };
-        let Some((color, kind)) = pick(&run.style().brush) else {
+        let (from, width, look, size) = match &item {
+            PositionedLayoutItem::GlyphRun(run) => {
+                (run.offset(), run.advance(), pick(&run.style().brush), run.run().font_size())
+            }
+            PositionedLayoutItem::InlineBox(own) => {
+                let tab = own.id.checked_sub(TABS).and_then(|index| tabs.get(index as usize));
+                (own.x, own.width, tab.and_then(&pick), tab.map_or(0.0, |tab| tab.size))
+            }
+        };
+        let to = (from + width).min(end);
+        if to <= from {
+            continue;
+        }
+        let Some((color, kind)) = look else {
             first = None;
             continue;
         };
-        let from = run.offset();
-        let new = Bar { from, to: from + run.advance(), color, kind, size: run.run().font_size() };
+        let new = Bar { from, to, color, kind, size };
         let start = *first.get_or_insert(bars.len());
         match bars[start..].last_mut() {
             Some(last) if last.color == color && last.kind == kind => last.to = new.to,
-            // A tab can lie between them.
             Some(last) => {
                 last.to = from;
                 bars.push(new);
@@ -982,8 +1360,8 @@ fn draw_bars(canvas: &mut dyn Canvas, bars: Vec<Bar>, (start, height): (f32, f32
 }
 
 /// Highlights are as high as their line, so that those of several lines touch each other.
-fn draw_highlights(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, at: Transform, own: &Line) {
-    for bar in bars(line, |ink| Some((ink.highlight?, Underline::Single))) {
+fn draw_highlights(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, tabs: &[Ink], at: Transform, own: &Line) {
+    for bar in bars(line, tabs, f32::MAX, |ink| Some((ink.highlight?, Underline::Single))) {
         let above = (bar.size * 1.0).min(own.baseline as f32);
         let below = (bar.size * 0.28).min((own.height - own.baseline).max(0.0) as f32);
         let area = Area { x: bar.from, y: -above, w: bar.to - bar.from, h: above + below };
@@ -993,11 +1371,11 @@ fn draw_highlights(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, at: Transf
     }
 }
 
-/// Draws a line, with its baseline at 0.
-fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: Transform, own: &Line) {
-    let below = bars(line, |ink| (ink.underline != Underline::None).then_some((ink.color, ink.underline)));
+/// Draws a line, with its baseline at 0. Underlines go up to `end`.
+fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, (text, tabs): (&str, &[Ink]), end: f32, at: Transform, own: &Line) {
+    let below = bars(line, tabs, end, |ink| (ink.underline != Underline::None).then_some((ink.color, ink.underline)));
     draw_bars(canvas, below, UNDERLINE, at);
-    let across = bars(line, |ink| ink.is_struck.then_some((ink.color, Underline::Single)));
+    let across = bars(line, tabs, end, |ink| ink.is_struck.then_some((ink.color, Underline::Single)));
     draw_bars(canvas, across, STRIKE, at);
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(run) = item else { continue };
@@ -1106,7 +1484,10 @@ mod tests {
         p.format.line = Spacing::Share(2.0);
         assert!((lay(&p, 200.0).height() - 24.0 * 1.149).abs() < 0.1);
         p.format.line = Spacing::Exactly(30.0);
-        assert_eq!(lay(&p, 200.0).lines[0], Line { top: 0.0, height: 30.0, baseline: 24.0, ends_page: false });
+        let line = lay(&p, 200.0).lines.remove(0);
+        assert_eq!((line.height, line.baseline), (30.0, 24.0));
+        // Only the letters have to fit at the end of a page.
+        assert!((line.height - line.spare - 12.0 * 1.149).abs() < 0.05);
         // On a grid, lines take whole steps.
         p.format.line = Spacing::Share(1.0);
         let rules = Rules { grid: Some(18.0), ..Rules::default() };
@@ -1150,14 +1531,14 @@ mod tests {
     fn a_page_can_end_inside() {
         let p = paragraph("one\u{C}two");
         let layout = lay(&p, 300.0);
-        let ends: Vec<bool> = layout.lines.iter().map(|line| line.ends_page).collect();
+        let ends: Vec<bool> = layout.lines.iter().map(|line| line.end.is_some()).collect();
         assert_eq!(ends, [true, false]);
         // At the end there is no empty line after it.
         let layout = lay(&paragraph("one\u{C}"), 300.0);
-        assert_eq!((layout.lines.len(), layout.lines[0].ends_page, layout.length()), (1, true, 4));
+        assert_eq!((layout.lines.len(), layout.lines[0].end, layout.length()), (1, Some(End::Page), 4));
         assert_eq!(layout.step(3, Step::Right), Some(4));
         let layout = lay(&paragraph("\u{C}"), 300.0);
-        assert!(layout.lines.len() == 1 && layout.lines[0].ends_page);
+        assert!(layout.lines.len() == 1 && layout.lines[0].end.is_some());
     }
 
     #[test]
@@ -1190,6 +1571,56 @@ mod tests {
         assert!(layout.lines[2].top >= 40.0 && layout.lines[2].top < 46.0, "{:?}", layout.lines[2]);
         let third = layout.line_range(2);
         assert!(layout.areas(third.start, third.end)[0].1 < 1.0);
+    }
+
+    #[test]
+    fn every_program_ends_lines_at_other_places() {
+        // The width is that of the first words, which end with one of the signs.
+        let first = |text: &str, sign: &str, origin: Origin| {
+            let at = text.find(sign).unwrap() + sign.len();
+            let width = lay(&paragraph(&text[..at]), 1000.0).caret(at).x + 1.0;
+            let rules = Rules { origin, ..Rules::default() };
+            let layout = TextLayout::new(&paragraph(text), width, &rules, None);
+            text[layout.line_range(0)].trim_end().to_owned()
+        };
+        for (text, sign, word, google) in [
+            ("one two/three", "/", "one", "one"),
+            ("one two-three", "-", "one two-", "one"),
+            ("one page-12", "-", "one page-", "one"),
+            ("one (two)three", ")", "one", "one"),
+        ] {
+            assert_eq!(first(text, sign, Origin::Other), word, "{text} in Word");
+            assert_eq!(first(text, sign, Origin::Google), google, "{text} in Google Docs");
+        }
+        assert_eq!(first("one two/three", "/", Origin::Here), "one two/");
+    }
+
+    #[test]
+    fn justified_lines_can_be_squeezed() {
+        let mut p = paragraph("aa bb cc dd ee ff gg hh ii jj kk");
+        let width = lay(&p, 1000.0).caret(p.text().len()).x;
+        let count = |p: &Paragraph, squeezes: bool| {
+            let rules = Rules { squeezes, ..Rules::default() };
+            TextLayout::new(p, width - 2.0, &rules, None).lines.len()
+        };
+        assert_eq!(count(&p, true), 2);
+        p.format.align = Align::Justify;
+        assert_eq!((count(&p, false), count(&p, true)), (2, 1));
+    }
+
+    #[test]
+    fn a_step_is_one_letter_everywhere() {
+        // Lines of Chinese text end between two letters, and Hebrew goes to the left.
+        for text in ["\u{6E05}\u{6668}\u{7684}".repeat(20), "a-b/ \u{5E9}\u{5DC}\u{5D5}\u{5DD} ".repeat(20)] {
+            let layout = lay(&paragraph(&text), 100.0);
+            assert!(layout.lines.len() > 3);
+            let mut at = 0;
+            for c in text.chars() {
+                assert_eq!(layout.step(at, Step::Right), Some(at + c.len_utf8()));
+                assert_eq!(layout.step(at + c.len_utf8(), Step::Left), Some(at));
+                at += c.len_utf8();
+            }
+        }
     }
 
     #[test]

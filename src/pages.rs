@@ -3,18 +3,19 @@
 
 use crate::colors::Color;
 use crate::doc::{Doc, Story};
-use crate::drawing::{At, Origin, Rels, Wrap};
+use crate::drawing::{At, Origin, Place, Rels, Wrap};
 use crate::flow;
 use crate::fonts;
+use crate::google::{self, PIXEL};
 use crate::inline::THING;
 use crate::lists::{self, Counter};
 use crate::styles::{Edge, EdgeKind, Format, Looks};
 use crate::table::{self, Merge, Table};
-use crate::text::{Rules, TextLayout};
+use crate::text::{End, Rules, TextLayout};
 use crate::words::{Facts, PageNumbers, Paragraph, Reader, Section, Start};
 use crate::xml::Element;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// A paragraph in lines.
@@ -62,6 +63,8 @@ pub struct LineItem {
     /// The top left corner of the line.
     pub x: f64,
     pub y: f64,
+    /// How far it is from there to the end of the cell. Pictures do not reach over it.
+    pub room: Option<f64>,
 }
 
 impl PartialEq for Item {
@@ -71,7 +74,8 @@ impl PartialEq for Item {
             (Item::Edge { from: a, to: b, edge: c }, Item::Edge { from: d, to: e, edge: f }) => a == d && b == e && c == f,
             (Item::Line(a), Item::Line(b)) => {
                 Arc::ptr_eq(&a.laid, &b.laid)
-                    && (a.story, a.paragraph, a.line, a.x, a.y) == (b.story, b.paragraph, b.line, b.x, b.y)
+                    && (a.story, a.paragraph, a.line) == (b.story, b.paragraph, b.line)
+                    && (a.x, a.y, a.room) == (b.x, b.y, b.room)
             }
             (
                 Item::Float { story: s, paragraph: p, laid: a, index: i, x, y },
@@ -229,7 +233,7 @@ type Notes = HashMap<(char, String), String>;
 
 /// What is the same for all paragraphs of a text.
 #[derive(Clone)]
-struct Place<'a> {
+struct Source<'a> {
     part: String,
     notes: &'a Notes,
     numbers: Option<PageNumbers>,
@@ -295,7 +299,7 @@ impl Setter {
         ends.push(blocks.len());
 
         let mut planner = Planner { setter: self, doc, looks: &looks, works: Vec::new(), counter: Counter::default(), rels: HashMap::new() };
-        let place = Place { part: doc.main().to_owned(), notes: &notes, numbers: None, own_note: None };
+        let place = Source { part: doc.main().to_owned(), notes: &notes, numbers: None, own_note: None };
         let mut index = 0;
         let mut plans = Vec::new();
         let mut number = 0;
@@ -323,7 +327,11 @@ impl Setter {
             };
             note_plans.push((note.clone(), plan));
         }
+        let above = doc.separator().filter(|_| !note_plans.is_empty() && looks.origin != google::Origin::Google);
+        let above = above.and_then(|story| planner.story(&story, &notes, None, None, &sections[0], 144.0));
         let results = planner.finish();
+        let above: Vec<Block> = above.into_iter().flatten().map(|plan| Block::new(plan, &results)).collect();
+        let separator = separator(&above, &looks);
 
         let mut stories = vec![Story::Body];
         let mut ready: Vec<Block> = plans.into_iter().map(|plan| Block::new(plan, &results)).collect();
@@ -340,7 +348,7 @@ impl Setter {
             }
         }
         if !end_notes.is_empty() {
-            ready.push(Block::Fixed(vec![separator()]));
+            ready.push(Block::Fixed(vec![separator.clone()]));
             ready.extend(end_notes);
             *ends.last_mut().expect("there is always one") = ready.len();
         }
@@ -350,9 +358,14 @@ impl Setter {
         let paragraphs: Vec<Arc<Laid>> = paragraphs.into_iter().flatten().collect();
         let margins = self.margins(doc, &sections, &notes);
         let slabs: Vec<Vec<Slab>> = (0..ready.len()).map(|index| slabs_of(&ready, index, Some(0), &looks)).collect();
-        let builder = Builder::new(&sections, &margins, &ready, &slabs, &note_slabs, &looks);
+        let builder = Builder::new(&sections, &margins, &ready, &slabs, (&note_slabs, &separator), &looks);
         let pages = builder.run(&ends);
-        let pages = self.add_margins(doc, pages, &sections, &notes, &mut stories);
+        let mut pages = self.add_margins(doc, pages, &sections, &notes, &mut stories);
+        if let Some(color) = looks.paper {
+            for page in &mut pages {
+                page.items.insert(0, Item::Fill { area: [0.0, 0.0, page.width, page.height], color });
+            }
+        }
 
         let pages: Vec<Arc<Page>> = pages
             .into_iter()
@@ -395,22 +408,47 @@ impl Setter {
     }
 
     /// How much room headers and footers need, by section and kind.
-    fn margins(&mut self, doc: &Doc, sections: &[Section], notes: &Notes) -> Vec<[(f64, f64); 3]> {
+    fn margins(&mut self, doc: &Doc, sections: &[Section], notes: &Notes) -> Vec<[Margins; 3]> {
         let looks = self.looks.clone();
-        let mut heights: HashMap<(String, u64), f64> = HashMap::new();
-        let mut height = |setter: &mut Setter, section: &Section, part: &Option<String>| {
+        let mut known: HashMap<(String, u64), (Vec<Slab>, f64)> = HashMap::new();
+        let mut margin = |setter: &mut Setter, section: &Section, part: &Option<String>, is_header: bool, blockers: &mut Vec<Blocker>| {
             let Some(part) = part else { return 0.0 };
             let width = section.width - section.left - section.right;
             let key = (part.clone(), width.to_bits());
-            *heights.entry(key).or_insert_with(|| {
+            let (slabs, height) = known.entry(key).or_insert_with(|| {
                 let numbers = PageNumbers { page: "1".to_owned(), pages: "1".to_owned() };
                 let story = Story::Margin(part.clone());
-                setter.margin(doc, &story, section, notes, numbers, &looks).1
-            })
+                setter.margin(doc, &story, section, notes, numbers, &looks)
+            });
+            // The text of the page flows around these things as well.
+            let area = Area::whole(section);
+            let mut add = |place: &Place, (x, y): (f64, f64), (width, height): (f64, f64)| {
+                let id = (usize::MAX, blockers.len());
+                blockers.push(Blocker::new(id, place, [x, y, x + width, y + height]));
+            };
+            for (slab, (left, top)) in slabs.iter().zip(area.margin(slabs, *height, is_header)) {
+                if let Some((place, width)) = &slab.table {
+                    add(place, (left, top), (*width, slab.height));
+                }
+                for (laid, _) in &slab.floats {
+                    for (index, (_, drawing)) in laid.paragraph.floats.iter().enumerate() {
+                        if let Some(place) = drawing.place.as_ref().filter(|place| place.wrap != Wrap::None) {
+                            add(place, area.float(laid, index, top), (drawing.width, drawing.height));
+                        }
+                    }
+                }
+            }
+            *height
         };
         let kinds = sections.iter().map(|section| {
             std::array::from_fn(|kind| {
-                (height(self, section, &section.headers[kind]), height(self, section, &section.footers[kind]))
+                let mut blockers = Vec::new();
+                let header = margin(self, section, &section.headers[kind], true, &mut blockers);
+                let footer = margin(self, section, &section.footers[kind], false, &mut blockers);
+                if looks.origin == google::Origin::Google {
+                    blockers.clear();
+                }
+                Margins { header, footer, blockers }
             })
         });
         kinds.collect()
@@ -426,8 +464,14 @@ impl Setter {
         let results = planner.finish();
         let blocks: Vec<Block> = plan.into_iter().map(|plan| Block::new(plan, &results)).collect();
         // The number of the story is put in later.
-        let (slabs, after) = stack(&blocks, Some(usize::MAX), looks);
-        let height = slabs.iter().map(|slab| slab.gap + slab.height).sum::<f64>() + after;
+        let story = Some(usize::MAX);
+        let slabs = blocks.iter().enumerate().flat_map(|(index, block)| match loose_slab(block, story, looks) {
+            Some(slab) => vec![slab],
+            None => slabs_of(&blocks, index, story, looks),
+        });
+        let (slabs, after) = (slabs.collect::<Vec<Slab>>(), space_after(&blocks));
+        let own = slabs.iter().filter(|slab| slab.table.is_none());
+        let height = own.map(|slab| slab.gap + slab.height).sum::<f64>() + after;
         (slabs, height)
     }
 
@@ -447,25 +491,23 @@ impl Setter {
                 let numbers =
                     PageNumbers { page: lists::number(page.number, &section.number_format), pages: count.clone() };
                 let (slabs, height) = self.margin(doc, &story, section, notes, numbers, &looks);
-                let mut y = if is_header { section.header } else { section.height - section.footer - height };
-                let area = Area { section, left: section.left, width: section.width - section.left - section.right };
-                for slab in slabs {
-                    y += slab.gap;
+                let area = Area::whole(section);
+                let places = area.margin(&slabs, height, is_header);
+                for (slab, (left, top)) in slabs.into_iter().zip(places) {
                     for (laid, paragraph) in slab.floats {
                         for number in 0..laid.paragraph.floats.len() {
-                            let (x, y) = area.float(&laid, number, y);
+                            let (x, y) = area.float(&laid, number, top);
                             let laid = laid.clone();
                             page.items.push(Item::Float { story: Some(index), paragraph, laid, index: number, x, y });
                         }
                     }
                     for item in slab.items {
-                        let mut item = item.moved(section.left, y);
+                        let mut item = item.moved(left, top);
                         if let Item::Line(LineItem { story, .. }) | Item::Float { story, .. } = &mut item {
                             *story = story.map(|_| index);
                         }
                         page.items.push(item);
                     }
-                    y += slab.height;
                 }
             }
         }
@@ -474,7 +516,12 @@ impl Setter {
 }
 
 fn rules(section: &Section, looks: &Looks) -> Rules {
-    Rules { grid: section.grid, letter_grid: section.letter_grid, tab: looks.tab, paper: Color::WHITE }
+    let (paper, origin) = (looks.paper.unwrap_or(Color::WHITE), looks.origin);
+    let squeezes = looks.is_modern && origin != google::Origin::Google;
+    let (grid, letter_grid, underlines_ends) = (section.grid, section.letter_grid, looks.underlines_ends);
+    let splits_ends = looks.is_old && origin == google::Origin::Other;
+    let counts_ends = !looks.is_modern;
+    Rules { grid, letter_grid, tab: looks.tab, paper, origin, squeezes, counts_ends, underlines_ends, splits_ends }
 }
 
 fn rels_of(doc: &Doc, part: &str) -> Rels {
@@ -511,7 +558,7 @@ impl Planner<'_> {
     fn story(&mut self, story: &Story, notes: &Notes, numbers: Option<PageNumbers>, own_note: Option<String>, section: &Section, width: f64) -> Option<Vec<Plan>> {
         let part = self.doc.part_of(story)?;
         let root = self.doc.story(story)?;
-        let place = Place { part, notes, numbers, own_note };
+        let place = Source { part, notes, numbers, own_note };
         let rules = rules(section, self.looks);
         let mut blocks = Vec::new();
         flow::blocks(root, &mut |e| blocks.push(e));
@@ -519,7 +566,7 @@ impl Planner<'_> {
         Some(blocks.into_iter().map(|e| self.block(e, &place, &mut index, width, &rules, &[])).collect())
     }
 
-    fn block(&mut self, e: &Arc<Element>, place: &Place, index: &mut usize, width: f64, rules: &Rules, parts: &[Arc<Element>]) -> Plan {
+    fn block(&mut self, e: &Arc<Element>, place: &Source, index: &mut usize, width: f64, rules: &Rules, parts: &[Arc<Element>]) -> Plan {
         if e.name == "w:p" {
             *index += 1;
             return Plan::Paragraph { index: *index - 1, work: self.paragraph(e, place, width, rules, parts) };
@@ -543,7 +590,7 @@ impl Planner<'_> {
         Plan::Table { table, cells, first }
     }
 
-    fn paragraph(&mut self, e: &Arc<Element>, place: &Place, width: f64, rules: &Rules, parts: &[Arc<Element>]) -> usize {
+    fn paragraph(&mut self, e: &Arc<Element>, place: &Source, width: f64, rules: &Rules, parts: &[Arc<Element>]) -> usize {
         let facts = self.setter.facts(&[e]).remove(0);
         let sign = self.looks.list(e.child("w:pPr")).and_then(|(id, level)| self.counter.next(&self.looks.lists, &id, level));
         let numbers = place.numbers.clone().filter(|_| facts.counts_pages);
@@ -610,7 +657,12 @@ impl Planner<'_> {
     }
 }
 
-fn lay(paragraph: Paragraph, width: f64, rules: &Rules, reader: &Reader, depth: usize) -> Laid {
+fn lay(mut paragraph: Paragraph, width: f64, rules: &Rules, reader: &Reader, depth: usize) -> Laid {
+    let inner = width - paragraph.format.left - paragraph.format.right;
+    for rule in paragraph.things.iter_mut().filter(|thing| thing.is_rule) {
+        rule.width = inner.max(1.0);
+        rule.shapes.iter_mut().for_each(|shape| shape.area[2] = rule.width);
+    }
     let text = TextLayout::new(&paragraph, width, rules, None);
     let mut boxes = Vec::new();
     let things = paragraph.things.iter().enumerate().map(|(index, d)| (false, index, d));
@@ -666,12 +718,20 @@ struct Slab {
     gap: f64,
     /// The part of the gap that belongs to itself. This stays after a page break that somebody made.
     own_gap: f64,
+    /// Google Docs always keeps this part.
+    keeps_gap: bool,
+    /// The part of the gap that something else needs which stands there.
+    blocked: f64,
     height: f64,
     items: Vec<Item>,
     /// Stands on the same page as the next one.
     keeps_next: bool,
+    /// That is because the next one is a line of the same paragraph.
+    keeps_lines: bool,
     starts_page: bool,
-    ends_page: bool,
+    end: Option<End>,
+    /// There is nothing to see in it.
+    is_blank: bool,
     /// The ids of notes at the foot of the page.
     notes: Vec<String>,
     /// A paragraph with things that go to a place of their own, and its number.
@@ -679,6 +739,10 @@ struct Slab {
     row: Option<Arc<RowParts>>,
     /// Rows that come again at the top of a new page.
     heads: Option<Arc<Vec<Slab>>>,
+    /// The part at its end that may stand below the end of the page.
+    spare: f64,
+    /// This is a whole table with a place of its own, and this is how wide it is.
+    table: Option<(Place, f64)>,
 }
 
 /// The cells of a row, so that it can go on on the next page.
@@ -688,6 +752,10 @@ struct RowParts {
     height: f64,
     is_exact: bool,
     stays_whole: bool,
+    /// It only goes on on the next page if this much of it fits on the first one.
+    least: f64,
+    /// The empty part at its end that may stand below the end of the page.
+    spare: f64,
 }
 
 #[derive(Clone)]
@@ -748,6 +816,17 @@ impl Block {
             _ => None,
         }
     }
+
+    /// Whether it is a table with a place of its own.
+    fn is_loose(&self) -> bool {
+        matches!(self, Block::Table { table: Table { place: Some(_), .. }, .. })
+    }
+}
+
+/// The blocks before and after one, without the tables that have places of their own.
+fn neighbors(blocks: &[Block], index: usize) -> (Option<&Block>, Option<&Block>) {
+    let is_near = |block: &&Block| !block.is_loose();
+    (blocks[..index].iter().rev().find(is_near), blocks[index + 1..].iter().find(is_near))
 }
 
 /// The space between two paragraphs.
@@ -764,13 +843,25 @@ fn is_one_box(a: &Format, b: &Format) -> bool {
 }
 
 fn slabs_of(blocks: &[Block], index: usize, story: Option<usize>, looks: &Looks) -> Vec<Slab> {
+    let (before, next) = neighbors(blocks, index);
+    let before = before.and_then(Block::format);
     match &blocks[index] {
         Block::Paragraph { index: number, laid } => {
-            let before = index.checked_sub(1).and_then(|i| blocks[i].format());
-            let next = blocks.get(index + 1);
-            paragraph_slabs(*number, laid, before, next.and_then(Block::format), next.is_some(), story, looks)
+            let mut slabs = paragraph_slabs(*number, laid, before, next.and_then(Block::format), next.is_some(), story, looks);
+            let format = &laid.paragraph.format;
+            if let Some(slab) = slabs.first_mut().filter(|_| index == 0 && format.is_auto.0) {
+                slab.gap -= format.before;
+                slab.own_gap -= format.before;
+            }
+            slabs
         }
-        Block::Table { table, cells, first } => table_slabs(table, cells, *first, story, looks),
+        Block::Table { table, cells, first } => {
+            let mut slabs = table_slabs(table, cells, *first, story, looks);
+            if let (Some(slab), Some(before)) = (slabs.first_mut(), before) {
+                slab.gap = before.after;
+            }
+            slabs
+        }
         Block::Fixed(slabs) => slabs.clone(),
     }
 }
@@ -795,12 +886,18 @@ fn paragraph_slabs(number: usize, laid: &Arc<Laid>, before: Option<&Format>, nex
     let mut bottom = 0.0;
     for (index, line) in lines.iter().enumerate() {
         let mut slab = Slab { gap: line.top - bottom, height: line.height, ..Slab::default() };
+        // Only the letters of the last line have to fit on a page, not the room below them.
+        slab.spare = if looks.origin != google::Origin::Google && !has_box { line.spare } else { 0.0 };
         bottom = line.top + line.height;
         let (is_first, is_last) = (index == 0, index + 1 == count);
         let mut down = 0.0;
         if is_first {
-            slab.own_gap = gap(None, format, looks.adds_space);
+            slab.blocked = line.top;
             slab.gap += gap(before, format, looks.adds_space);
+            // The space after the paragraph before counts even if that stands on another page.
+            slab.own_gap = gap(before, format, looks.adds_space) - before.map_or(0.0, |before| before.after);
+            slab.own_gap = slab.own_gap.max(0.0);
+            slab.keeps_gap = looks.origin == google::Origin::Google;
             slab.starts_page = format.starts_page;
             if !laid.paragraph.floats.is_empty() {
                 slab.floats.push((laid.clone(), number));
@@ -833,8 +930,10 @@ fn paragraph_slabs(number: usize, laid: &Arc<Laid>, before: Option<&Format>, nex
                 slab.items.push(Item::Edge { from: (x0, slab.height), to: (x1, slab.height), edge });
             }
         }
-        slab.items.push(Item::Line(LineItem { story, paragraph: number, laid: laid.clone(), line: index, x: 0.0, y: down }));
-        slab.ends_page = line.ends_page;
+        slab.items.push(Item::Line(LineItem { story, paragraph: number, laid: laid.clone(), line: index, x: 0.0, y: down, room: None }));
+        slab.end = line.end;
+        let is_blank = count == 1 && laid.text.is_empty() && laid.paragraph.floats.is_empty();
+        slab.is_blank = is_blank && looks.origin != google::Origin::Google;
         if !notes.is_empty() {
             let range = laid.text.line_range(index);
             let is_here = |at: usize| range.contains(&at) || is_last;
@@ -845,7 +944,8 @@ fn paragraph_slabs(number: usize, laid: &Arc<Laid>, before: Option<&Format>, nex
             format.keeps_next && has_next
         } else {
             format.keeps_lines || format.avoids_single && (is_first || index + 2 == count)
-        } && !line.ends_page;
+        } && line.end.is_none();
+        slab.keeps_lines = slab.keeps_next && !is_last;
         slabs.push(slab);
     }
     slabs
@@ -854,8 +954,12 @@ fn paragraph_slabs(number: usize, laid: &Arc<Laid>, before: Option<&Format>, nex
 /// Everything in a cell or a note, and the space below the last paragraph.
 fn stack(blocks: &[Block], story: Option<usize>, looks: &Looks) -> (Vec<Slab>, f64) {
     let slabs = (0..blocks.len()).flat_map(|index| slabs_of(blocks, index, story, looks)).collect();
-    let after = blocks.last().and_then(Block::format).map_or(0.0, |format| format.after);
-    (slabs, after)
+    (slabs, space_after(blocks))
+}
+
+fn space_after(blocks: &[Block]) -> f64 {
+    let last = blocks.last().and_then(Block::format).filter(|format| !format.is_auto.1);
+    last.map_or(0.0, |format| format.after)
 }
 
 fn table_slabs(table: &Table, cells: &[Vec<Vec<Block>>], first: usize, story: Option<usize>, looks: &Looks) -> Vec<Slab> {
@@ -863,7 +967,7 @@ fn table_slabs(table: &Table, cells: &[Vec<Vec<Block>>], first: usize, story: Op
     let mut number = first;
     let mut rows: Vec<RowParts> = Vec::new();
     for (row, own) in table.rows.iter().zip(cells) {
-        let mut parts = RowParts { cells: Vec::new(), height: row.height, is_exact: row.is_exact, stays_whole: row.stays_whole };
+        let mut parts = RowParts { cells: Vec::new(), height: row.height, is_exact: row.is_exact, stays_whole: row.stays_whole, least: 0.0, spare: 0.0 };
         for (cell, blocks) in row.cells.iter().zip(own) {
             let (slabs, after) = stack(blocks, story, looks);
             let x = place(cell.column);
@@ -882,6 +986,14 @@ fn table_slabs(table: &Table, cells: &[Vec<Vec<Block>>], first: usize, story: Op
             number += flow::count(&cell.element);
         }
         rows.push(parts);
+    }
+    leave_room_for_lines(&mut rows, looks.is_ours());
+    if looks.is_ours() {
+        // Google Docs only cares about the text, and the line below it.
+        for row in &mut rows {
+            let spare = row.cells.iter().map(|cell| cell.margins[3]).fold(f64::MAX, f64::min);
+            row.spare = (spare - PIXEL).clamp(0.0, row.height.max(100.0));
+        }
     }
     // Rows are as high as the cells that are only in them.
     for (row, parts) in table.rows.iter().zip(&mut rows) {
@@ -926,6 +1038,54 @@ fn table_slabs(table: &Table, cells: &[Vec<Vec<Block>>], first: usize, story: Op
         slab.keeps_next |= first.is_some_and(|slab| slab.keeps_next) && index < last;
     }
     slabs
+}
+
+/// All rows of a table with a place of its own, in one slab that does not move the text on.
+fn loose_slab(block: &Block, story: Option<usize>, looks: &Looks) -> Option<Slab> {
+    let Block::Table { table, cells, first } = block else { return None };
+    let place = table.place.clone()?;
+    let mut whole = Slab { table: Some((place, table.widths.iter().sum())), ..Slab::default() };
+    for slab in table_slabs(table, cells, *first, story, looks) {
+        whole.items.extend(slab.items.into_iter().map(|item| item.moved(-table.left, whole.height)));
+        whole.notes.extend(slab.notes);
+        whole.height += slab.height;
+    }
+    Some(whole)
+}
+
+/// The lines between rows take some room as well: each row begins with the line above it, and the last
+/// one ends with the line below it. In Word, the line of the row above may stand in the margin of the
+/// cells. In Google Docs all lines come on top of that, and are some pixels wide.
+fn leave_room_for_lines(rows: &mut [RowParts], is_ours: bool) {
+    let pixels = |points: f64| (points / PIXEL).round() * PIXEL;
+    let widest = |row: &RowParts, edge: fn(&RowCell) -> Option<Edge>| {
+        // Double lines have as much room between them.
+        let width = |edge: Edge| if edge.kind == EdgeKind::Double && !is_ours { edge.width * 3.0 } else { edge.width };
+        let widths = row.cells.iter().filter_map(edge).map(width);
+        widths.map(|width| if is_ours { pixels(width).max(PIXEL) } else { width }).fold(0.0, f64::max)
+    };
+    let mut above = 0.0;
+    let count = rows.len();
+    for (index, row) in rows.iter_mut().enumerate() {
+        let own = widest(row, |cell| cell.edges.top);
+        let top = own.max(above);
+        above = widest(row, |cell| cell.edges.bottom);
+        let bottom = if index + 1 == count { above } else { 0.0 };
+        for cell in &mut row.cells {
+            cell.margins[1] = if is_ours { cell.margins[1] + top } else { (cell.margins[1] + own).max(top) };
+            cell.margins[3] += bottom;
+        }
+        if row.height > 0.0 {
+            let margins = row.cells.iter().map(|cell| cell.margins[1] + cell.margins[3]).fold(0.0, f64::max);
+            row.height = match (is_ours, row.is_exact) {
+                (true, _) => pixels(row.height + top) + bottom,
+                (false, true) => row.height + bottom,
+                // The least height of a row is that of what stands in it.
+                (false, false) => row.height + margins,
+            };
+            row.least = if is_ours { 0.0 } else { row.height };
+        }
+    }
 }
 
 /// Gives the text of cells that go over several rows to the rows that it is next to.
@@ -987,7 +1147,7 @@ fn merge_cells(table: &Table, rows: &mut [RowParts]) {
 }
 
 fn row_slab(parts: &RowParts) -> Slab {
-    let mut slab = Slab { height: parts.height, row: Some(Arc::new(parts.clone())), ..Slab::default() };
+    let mut slab = Slab { height: parts.height, row: Some(Arc::new(parts.clone())), spare: parts.spare, ..Slab::default() };
     let mut lines = Vec::new();
     for cell in &parts.cells {
         let area = [cell.x, 0.0, cell.width, parts.height];
@@ -1007,7 +1167,14 @@ fn row_slab(parts: &RowParts) -> Slab {
         let mut y = cell.margins[1] + (parts.height - cell.needed()).max(0.0) * cell.anchor;
         for own in &cell.slabs {
             y += own.gap;
-            lines.extend(own.items.iter().map(|item| item.clone().moved(cell.x + cell.margins[0], y)));
+            lines.extend(own.items.iter().map(|item| {
+                let mut item = item.clone().moved(cell.x + cell.margins[0], y);
+                if let Item::Line(line) = &mut item {
+                    let own = right - line.x;
+                    line.room = Some(line.room.map_or(own, |room| room.min(own)));
+                }
+                item
+            }));
             slab.notes.extend(own.notes.iter().cloned());
             for (laid, paragraph) in &own.floats {
                 for (index, (_, drawing)) in laid.paragraph.floats.iter().enumerate() {
@@ -1041,7 +1208,11 @@ fn split_row(parts: &RowParts, height: f64) -> Option<(RowParts, RowParts)> {
             y += slab.gap + slab.height;
             y + cell.margins[3] <= height + 0.01
         });
-        let count = fits.count();
+        let mut count = fits.count();
+        // The first and the last line of a paragraph do not stand alone.
+        while count > 0 && count < cell.slabs.len() && cell.slabs[count - 1].keeps_lines {
+            count -= 1;
+        }
         if count == 0 && !cell.slabs.is_empty() {
             return None;
         }
@@ -1058,13 +1229,27 @@ fn split_row(parts: &RowParts, height: f64) -> Option<(RowParts, RowParts)> {
     }
     let needed = |parts: &RowParts| parts.cells.iter().map(RowCell::needed).fold(1.0, f64::max);
     (first.height, rest.height) = (needed(&first), needed(&rest));
+    rest.least = 0.0;
     Some((first, rest))
 }
 
-/// The line above notes.
-fn separator() -> Slab {
+/// The line above notes, which stands in a paragraph of its own.
+fn separator(own: &[Block], looks: &Looks) -> Slab {
+    let line = match own.first() {
+        Some(Block::Paragraph { laid, .. }) => laid.text.lines.first().map(|line| (line, laid.paragraph.end.size)),
+        _ => None,
+    };
+    let (slabs, after) = stack(own, None, looks);
+    let (y, height) = match line {
+        _ if looks.origin == google::Origin::Google => (9.4, 15.0),
+        Some((line, size)) => {
+            let height = slabs.iter().map(|slab| slab.gap + slab.height).sum::<f64>();
+            (slabs[0].gap + line.baseline - size * 0.12, height + after)
+        }
+        None => (4.0, 9.0),
+    };
     let edge = Edge { width: 0.5, color: None, kind: EdgeKind::Solid, space: 0.0 };
-    Slab { height: 9.0, items: vec![Item::Edge { from: (0.0, 4.0), to: (144.0, 4.0), edge }], keeps_next: true, ..Slab::default() }
+    Slab { height, items: vec![Item::Edge { from: (0.0, y), to: (144.0, y), edge }], keeps_next: true, ..Slab::default() }
 }
 
 fn spot(at: At, room: f64, size: f64) -> f64 {
@@ -1082,23 +1267,50 @@ struct Area<'a> {
 }
 
 impl Area<'_> {
+    /// The place between the left and the right margin.
+    fn whole(section: &Section) -> Area<'_> {
+        Area { section, left: section.left, width: section.width - section.left - section.right }
+    }
+
+    /// The top left corners of all parts of a header or footer with this height.
+    fn margin(&self, slabs: &[Slab], height: f64, is_header: bool) -> Vec<(f64, f64)> {
+        let s = self.section;
+        let mut y = if is_header { s.header } else { s.height - s.footer - height };
+        let places = slabs.iter().map(|slab| {
+            y += slab.gap;
+            if let Some((place, width)) = &slab.table {
+                return self.spot(place, (*width, slab.height), y);
+            }
+            y += slab.height;
+            (self.left, y - slab.height)
+        });
+        places.collect()
+    }
+
     /// The place of a thing whose paragraph begins at this height.
     fn float(&self, laid: &Laid, index: usize, top: f64) -> (f64, f64) {
         let (_, drawing) = &laid.paragraph.floats[index];
-        let Some(place) = &drawing.place else { return (self.left, top) };
+        match &drawing.place {
+            Some(place) => self.spot(place, (drawing.width, drawing.height), top),
+            None => (self.left, top),
+        }
+    }
+
+    /// The place of something with this size.
+    fn spot(&self, place: &Place, (width, height): (f64, f64), top: f64) -> (f64, f64) {
         let s = self.section;
         let (from, room) = match place.across.from {
             Origin::Page => (0.0, s.width),
             Origin::Margin => (s.left, s.width - s.left - s.right),
             Origin::Text => (self.left, self.width),
         };
-        let x = from + spot(place.across.at, room, drawing.width);
+        let x = from + spot(place.across.at, room, width);
         let (from, room) = match place.down.from {
             Origin::Page => (0.0, s.height),
             Origin::Margin => (s.top, s.height - s.top - s.bottom),
             Origin::Text => (top, 0.0),
         };
-        (x, from + spot(place.down.at, room, drawing.height))
+        (x, from + spot(place.down.at, room, height))
     }
 }
 
@@ -1112,6 +1324,21 @@ struct Blocker {
     /// Left, top, right and bottom, with the space to the text.
     area: [f64; 4],
     wrap: Wrap,
+}
+
+impl Blocker {
+    /// Something with this place that covers this area.
+    fn new(id: (usize, usize), place: &Place, area: [f64; 4]) -> Blocker {
+        let [l, t, r, b] = place.room;
+        Blocker { id, area: [area[0] - l, area[1] - t, area[2] + r, area[3] + b], wrap: place.wrap }
+    }
+}
+
+/// The heights of a header and a footer, and what the text flows around there.
+struct Margins {
+    header: f64,
+    footer: f64,
+    blockers: Vec<Blocker>,
 }
 
 /// Where the work can start again, after something was found that changes the lines before it.
@@ -1140,10 +1367,12 @@ struct Placed {
 
 struct Builder<'a> {
     sections: &'a [Section],
-    margins: &'a [[(f64, f64); 3]],
+    margins: &'a [[Margins; 3]],
     blocks: &'a [Block],
     slabs: &'a [Vec<Slab>],
     note_slabs: &'a HashMap<String, Vec<Slab>>,
+    /// The line above notes.
+    separator: &'a Slab,
     looks: &'a Looks,
     pages: Vec<Page>,
     section: usize,
@@ -1155,6 +1384,8 @@ struct Builder<'a> {
     y: f64,
     /// Nothing is in the column yet.
     is_fresh: bool,
+    /// There is a table on the page that the text flows around, so the text may have to go on.
+    has_table: bool,
     /// The page was begun by a break that somebody made, so the space above the text stays.
     keeps_gap: bool,
     notes: Vec<Slab>,
@@ -1163,15 +1394,24 @@ struct Builder<'a> {
     placed: Vec<Placed>,
     mark: Option<Mark>,
     restarts: usize,
+    /// How often each thing was the reason for that. It may move the text above to other pages, and
+    /// then follow it there, but not forever.
+    pushes: HashMap<(usize, usize), usize>,
+    /// Where the current paragraph begins, or the headings that stay with it.
+    stays: Option<Mark>,
+    /// The first block of the next section.
+    end: usize,
+    /// Up to here, nothing has to stay together.
+    loose: (usize, usize),
 }
 
 impl<'a> Builder<'a> {
     fn new(
         sections: &'a [Section],
-        margins: &'a [[(f64, f64); 3]],
+        margins: &'a [[Margins; 3]],
         blocks: &'a [Block],
         slabs: &'a [Vec<Slab>],
-        note_slabs: &'a HashMap<String, Vec<Slab>>,
+        (note_slabs, separator): (&'a HashMap<String, Vec<Slab>>, &'a Slab),
         looks: &'a Looks,
     ) -> Builder<'a> {
         Builder {
@@ -1180,6 +1420,7 @@ impl<'a> Builder<'a> {
             blocks,
             slabs,
             note_slabs,
+            separator,
             looks,
             pages: Vec::new(),
             section: 0,
@@ -1188,6 +1429,7 @@ impl<'a> Builder<'a> {
             top: 0.0,
             y: 0.0,
             is_fresh: true,
+            has_table: false,
             keeps_gap: true,
             notes: Vec::new(),
             notes_height: 0.0,
@@ -1195,6 +1437,10 @@ impl<'a> Builder<'a> {
             placed: Vec::new(),
             mark: None,
             restarts: 0,
+            pushes: HashMap::new(),
+            stays: None,
+            end: 0,
+            loose: (0, 0),
         }
     }
 
@@ -1226,7 +1472,8 @@ impl<'a> Builder<'a> {
         } else {
             0
         };
-        let (header, footer) = self.margins[self.section][kind];
+        let Margins { header, footer, blockers } = &self.margins[self.section][kind];
+        let (header, footer, blockers) = (*header, *footer, blockers.clone());
         let mut top = section.top;
         let mut bottom = section.height - section.bottom;
         if header > 0.0 {
@@ -1248,9 +1495,10 @@ impl<'a> Builder<'a> {
             bottom,
         });
         (self.top, self.y, self.column, self.is_fresh) = (top, top, 0, true);
-        self.blockers.clear();
+        self.blockers = blockers;
+        self.has_table = false;
         self.placed.clear();
-        self.mark = None;
+        (self.mark, self.stays) = (None, None);
         self.restarts = 0;
     }
 
@@ -1260,7 +1508,7 @@ impl<'a> Builder<'a> {
         }
         let left = self.own().columns[0].0;
         let mut y = self.page().bottom - self.notes_height;
-        for slab in std::iter::once(separator()).chain(std::mem::take(&mut self.notes)) {
+        for slab in std::iter::once(self.separator.clone()).chain(std::mem::take(&mut self.notes)) {
             y += slab.gap;
             let items = slab.items.into_iter().map(|item| item.moved(left, y));
             self.page().items.extend(items);
@@ -1270,8 +1518,8 @@ impl<'a> Builder<'a> {
     }
 
     /// Goes on in the next column, or on the next page.
-    fn next_column(&mut self, is_wanted: bool) {
-        self.keeps_gap = is_wanted;
+    fn next_column(&mut self) {
+        (self.stays, self.keeps_gap) = (None, false);
         if self.column + 1 < self.own().columns.len() {
             self.column += 1;
             (self.y, self.is_fresh) = (self.top, true);
@@ -1294,7 +1542,7 @@ impl<'a> Builder<'a> {
             let lowest = self.placed.iter().map(|p| p.y + p.height).fold(self.y, f64::max);
             (self.top, self.y, self.column, self.is_fresh) = (lowest, lowest, 0, lowest <= self.page().top);
             self.placed.clear();
-            self.mark = None;
+            (self.mark, self.stays) = (None, None);
             return;
         }
         // The notes of the page before belong to the section before.
@@ -1321,11 +1569,14 @@ impl<'a> Builder<'a> {
     }
 
     fn blocks(&mut self, start: usize, end: usize) {
+        self.end = end;
         let mut block = start;
         let mut at = 0;
         let all = self.slabs;
         // The slabs of this block, if they are not the usual ones any more.
         let mut own: Option<Vec<Slab>> = None;
+        // How much was on the page before the things of this block.
+        let mut items = 0;
         while block < end {
             let Some(slab) = own.as_deref().unwrap_or(&all[block]).get(at).cloned() else {
                 (block, at, own) = (block + 1, 0, None);
@@ -1336,40 +1587,55 @@ impl<'a> Builder<'a> {
                     // Only the usual slabs can be found again by their numbers.
                     self.restarts = usize::MAX;
                 }
-                self.mark = Some(Mark {
-                    block,
-                    slab: at,
-                    items: self.page().items.len(),
-                    notes: self.notes.len(),
-                    notes_height: self.notes_height,
-                    region: self.placed.len(),
-                    y: self.y,
-                    column: self.column,
-                    is_fresh: self.is_fresh,
-                });
+                self.mark = Some(self.here(block, at));
+            }
+            // Tables with a place of their own belong to the paragraph after them.
+            let next = (block + 1..end).find(|next| !self.blocks[*next].is_loose()).and_then(|next| all[next].first());
+            if at == 0 && own.is_none() && self.blocks[block].is_loose() {
+                if next.is_some_and(|next| !self.is_fresh && (next.starts_page || !self.fits(next))) {
+                    let is_page = next.is_some_and(|next| next.starts_page);
+                    if is_page { self.new_page() } else { self.next_column() }
+                    self.keeps_gap = false;
+                    continue;
+                }
+                let top = self.y + next.map_or(0.0, |next| self.gap(next));
+                if self.place_table(block, top) {
+                    let mark = self.mark.clone().expect("was set above");
+                    self.restarts += 1;
+                    self.go_back(&mark);
+                    self.stays = None;
+                    (block, at) = (mark.block, mark.slab);
+                } else {
+                    block += 1;
+                }
+                continue;
             }
             if slab.starts_page && at == 0 && !(self.is_fresh && self.column == 0) {
-                self.keeps_gap = true;
                 self.new_page();
+                self.keeps_gap = false;
                 continue;
+            }
+            // Where to go back to if this does not fit, together with the headings right before it.
+            let follows = block > start && all[block - 1].last().is_some_and(|slab| slab.keeps_next);
+            if at == 0 && own.is_none() && !follows {
+                self.stays = (!self.is_fresh).then(|| self.here(block, 0));
             }
             // Things that stand at places of their own come first, as the text flows around them.
             if at == 0 && own.is_none() && slab.row.is_none() {
                 let gap = self.gap(&slab);
-                if !self.fits_group(block, at, &own) && !self.is_fresh {
-                    self.next_column(false);
+                let is_end = block + 1 == end && end < all.len() && slab.is_blank;
+                if !is_end && !self.fits_group(block, at, &own) && !self.is_fresh {
+                    self.next_column();
                     continue;
                 }
                 let top = self.y + gap;
+                items = self.page().items.len();
                 if !slab.floats.is_empty() && self.place_floats(&slab, top) {
                     // Something reaches into the text above, which has to be set again.
                     let mark = self.mark.clone().expect("was set above");
                     self.restarts += 1;
-                    self.page().items.truncate(mark.items);
-                    self.notes.truncate(mark.notes);
-                    self.notes_height = mark.notes_height;
-                    self.placed.truncate(mark.region);
-                    (self.y, self.column, self.is_fresh) = (mark.y, mark.column, mark.is_fresh);
+                    self.go_back(&mark);
+                    self.stays = None;
                     (block, at, own) = (mark.block, mark.slab, None);
                     continue;
                 }
@@ -1378,20 +1644,35 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             }
-            if self.fits_group(block, at, &own) || self.is_fresh && self.fits(&slab) {
+            if at == 0 && own.is_none() && slab.row.is_some() && self.looks.origin != google::Origin::Google {
+                own = self.move_aside(block);
+                if own.is_some() {
+                    continue;
+                }
+            }
+            // The empty paragraph at the end of a section never needs a page of its own.
+            let is_end = block + 1 == end && end < all.len() && slab.is_blank;
+            if is_end || self.fits_group(block, at, &own) || self.is_fresh && self.fits(&slab) {
                 self.place(&slab);
                 at += 1;
-                if slab.ends_page {
-                    let is_last = at >= own.as_ref().unwrap_or(&all[block]).len() && block + 1 >= end;
-                    if !is_last {
-                        self.next_column(true);
+                let is_last = at >= own.as_ref().unwrap_or(&all[block]).len() && block + 1 >= end;
+                match slab.end.filter(|_| !is_last) {
+                    Some(End::Page) => {
+                        self.new_page();
+                        self.keeps_gap = false;
                     }
+                    Some(End::Column) => {
+                        self.next_column();
+                        self.keeps_gap = !self.looks.is_modern;
+                    }
+                    None => {}
                 }
                 continue;
             }
             // A row that is too high goes on on the next page.
             let free = self.bottom() - self.y - self.gap(&slab);
-            let parts = slab.row.as_ref().and_then(|row| split_row(row, free));
+            let row = slab.row.as_ref().filter(|row| self.is_fresh || row.least <= free + 0.01);
+            let parts = row.and_then(|row| split_row(row, free));
             if let Some((first, rest)) = parts {
                 let part = |parts: &RowParts| Slab { heads: slab.heads.clone(), gap: 0.0, ..row_slab(parts) };
                 let mut first = part(&first);
@@ -1400,30 +1681,72 @@ impl<'a> Builder<'a> {
                 let mut slabs = own.take().unwrap_or_else(|| all[block].clone());
                 slabs[at] = Slab { keeps_next: slab.keeps_next, ..part(&rest) };
                 own = Some(slabs);
-                self.next_column(false);
+                self.next_column();
                 self.repeat_heads(&slab);
                 continue;
             }
-            if self.is_fresh {
+            if self.is_fresh && !self.has_table {
                 // It never fits, so it has to reach over the end.
                 self.place(&slab);
                 at += 1;
                 if at < own.as_ref().unwrap_or(&all[block]).len() || block + 1 < end {
-                    self.next_column(false);
+                    self.next_column();
                 }
                 continue;
             }
-            self.next_column(false);
+            if let (Block::Paragraph { .. }, 0) = (&self.blocks[block], at) {
+                // There was no room next to something, so the whole paragraph moves on, with its things
+                // and the headings before it.
+                self.page().items.truncate(items);
+                if let Some(mark) = self.stays.take() {
+                    self.go_back(&mark);
+                    block = mark.block;
+                }
+                if let Block::Paragraph { index, .. } = &self.blocks[block] {
+                    self.blockers.retain(|blocker| blocker.id.0 < *index);
+                }
+                own = None;
+            }
+            self.next_column();
             self.repeat_heads(&slab);
         }
     }
 
+    fn here(&mut self, block: usize, slab: usize) -> Mark {
+        Mark {
+            block,
+            slab,
+            items: self.page().items.len(),
+            notes: self.notes.len(),
+            notes_height: self.notes_height,
+            region: self.placed.len(),
+            y: self.y,
+            column: self.column,
+            is_fresh: self.is_fresh,
+        }
+    }
+
+    /// Whether something may make the text above it begin again.
+    fn may_push(&mut self, id: (usize, usize)) -> bool {
+        let pushes = self.pushes.entry(id).or_default();
+        *pushes += 1;
+        *pushes < 4 && self.restarts < 4
+    }
+
+    fn go_back(&mut self, mark: &Mark) {
+        self.page().items.truncate(mark.items);
+        self.notes.truncate(mark.notes);
+        self.notes_height = mark.notes_height;
+        self.placed.truncate(mark.region);
+        (self.y, self.column, self.is_fresh) = (mark.y, mark.column, mark.is_fresh);
+    }
+
     /// The space above a slab, which depends on where it is.
     fn gap(&self, slab: &Slab) -> f64 {
-        match (self.is_fresh, self.keeps_gap) {
+        match (self.is_fresh, self.keeps_gap || slab.keeps_gap) {
             (false, _) => slab.gap,
-            (true, true) => slab.own_gap,
-            (true, false) => 0.0,
+            (true, true) => slab.own_gap + slab.blocked,
+            (true, false) => slab.blocked,
         }
     }
 
@@ -1431,43 +1754,51 @@ impl<'a> Builder<'a> {
         let notes = slab.notes.iter().filter_map(|id| self.note_slabs.get(id)).flatten();
         let height: f64 = notes.map(|slab| slab.gap + slab.height).sum();
         // The line above the notes takes some room as well.
-        if height > 0.0 && self.notes.is_empty() { height + separator().height } else { height }
+        if height > 0.0 && self.notes.is_empty() { height + self.separator.height } else { height }
     }
 
     fn fits(&self, slab: &Slab) -> bool {
-        self.y + self.gap(slab) + slab.height + self.notes_of(slab) <= self.bottom() + 0.01
+        self.y + self.gap(slab) + slab.height - slab.spare + self.notes_of(slab) <= self.bottom() + 0.01
     }
 
     /// Whether a slab fits together with those that must stay with it.
-    fn fits_group(&self, mut block: usize, mut at: usize, own: &Option<Vec<Slab>>) -> bool {
+    fn fits_group(&mut self, mut block: usize, mut at: usize, own: &Option<Vec<Slab>>) -> bool {
         let start = block;
+        let first = own.as_ref().unwrap_or(&self.slabs[block]).get(at);
+        let fits_alone = first.is_none_or(|slab| self.fits(slab));
+        if (block, at) < self.loose {
+            return fits_alone;
+        }
         let mut height = 0.0;
         let mut notes = 0.0;
         let mut is_first = true;
+        let mut fits = true;
         let most = self.bottom() - self.y;
-        loop {
+        let whole = self.page().bottom - self.top;
+        while block < self.end {
             let slabs = if block == start { own.as_ref().unwrap_or(&self.slabs[block]) } else { &self.slabs[block] };
             let Some(slab) = slabs.get(at) else {
                 (block, at) = (block + 1, 0);
-                if block >= self.blocks.len() {
-                    return true;
-                }
                 continue;
             };
             if slab.starts_page && !is_first {
-                return true;
+                break;
             }
             height += if is_first { self.gap(slab) } else { slab.gap } + slab.height;
             notes += self.notes_of(slab);
             is_first = false;
-            if height + notes > most + 0.01 {
-                return false;
-            }
+            fits &= height - slab.spare + notes <= most + 0.01;
             if !slab.keeps_next {
-                return true;
+                break;
             }
             at += 1;
         }
+        if height > whole + 0.01 && (block, at) > (start, 0) {
+            // They cannot all stay on one page, so they go wherever there is room.
+            self.loose = (block, at);
+            return fits_alone;
+        }
+        fits
     }
 
     fn place(&mut self, slab: &Slab) {
@@ -1490,18 +1821,22 @@ impl<'a> Builder<'a> {
         self.page().items.extend(items);
         let end = self.page().items.len();
         self.placed.push(Placed { items: start..end, gap, height: slab.height, keeps_next: slab.keeps_next, x, y });
+        self.add_notes(slab);
+        self.y = y + slab.height;
+        self.is_fresh = false;
+    }
+
+    fn add_notes(&mut self, slab: &Slab) {
         for id in &slab.notes {
             let more = self.notes_height;
             if let Some(slabs) = self.note_slabs.get(id) {
                 self.notes_height += slabs.iter().map(|slab| slab.gap + slab.height).sum::<f64>();
                 if more == 0.0 {
-                    self.notes_height += separator().height;
+                    self.notes_height += self.separator.height;
                 }
                 self.notes.extend(slabs.iter().cloned());
             }
         }
-        self.y = y + slab.height;
-        self.is_fresh = false;
     }
 
     fn repeat_heads(&mut self, slab: &Slab) {
@@ -1528,19 +1863,107 @@ impl<'a> Builder<'a> {
                 self.page().items.push(Item::Float { story, paragraph, laid: laid.clone(), index, x, y });
                 let Some(place) = drawing.place.as_ref().filter(|place| place.wrap != Wrap::None) else { continue };
                 let id = (*number, index);
-                let [l, t, r, b] = place.room;
-                let area = [x - l, y - t, x + drawing.width + r, y + drawing.height + b];
+                let new = Blocker::new(id, place, [x, y, x + drawing.width, y + drawing.height]);
+                let area = new.area;
                 if let Some(known) = self.blockers.iter_mut().find(|known| known.id == id) {
-                    known.area = area;
+                    *known = new;
                     continue;
                 }
-                self.blockers.push(Blocker { id, area, wrap: place.wrap });
+                self.blockers.push(new);
                 let from = self.mark.as_ref().map_or(top, |mark| mark.y);
                 let is_above = area[1] < top - 1.0 && area[3] > from && !self.placed.is_empty();
-                reaches_up |= is_above && self.restarts < 4;
+                reaches_up |= is_above && self.may_push(id);
             }
         }
         reaches_up
+    }
+
+    /// Puts a table at its own place, and goes on on the next page if it is too high. The paragraph
+    /// after it begins here. Returns whether the table reaches into the text above.
+    fn place_table(&mut self, block: usize, top: f64) -> bool {
+        let Block::Table { table, first, .. } = &self.blocks[block] else { return false };
+        let Some(place) = &table.place else { return false };
+        let width: f64 = table.widths.iter().sum();
+        let mut rows: VecDeque<Slab> = self.slabs[block].iter().cloned().collect();
+        let height: f64 = rows.iter().map(|row| row.height).sum();
+        let section = self.own();
+        let spot = |column: usize| {
+            let (left, room) = section.columns[column];
+            Area { section, left, width: room }.spot(place, (width, height), top)
+        };
+        let (mut x, mut y) = spot(self.column);
+        if y < 0.0 {
+            // It is higher than the page.
+            y = self.page().top;
+        }
+        let id = (*first, usize::MAX);
+        let known = self.blockers.iter().find(|known| known.id == id);
+        if let Some(known) = known {
+            // The text above was only set again to make room for it.
+            y = known.area[1] + place.room[1];
+        } else {
+            // Tables do not stand on each other.
+            for other in self.blockers.iter().filter(|other| other.id.1 == id.1) {
+                let [left, above, right, below] = other.area;
+                if x < right && x + width > left && y < below && y + height > above {
+                    y = below;
+                }
+            }
+        }
+        let reaches_up = y < top - 1.0 && !self.placed.is_empty() && known.is_none() && self.may_push(id);
+        // In older files, tables with a place on the page may go down to the end of the paper.
+        let is_free = place.down.from != Origin::Text && !self.looks.is_modern;
+        let mut start = y;
+        // Nothing else is on the page, so a row has to stay here, even if it does not fit.
+        let mut is_new = y <= self.top;
+        loop {
+            // It can also stand between the text and the end of the page.
+            let end = if y < self.bottom() && !is_free { self.bottom() } else { section.height - section.footer };
+            while let Some(row) = rows.pop_front() {
+                let free = end - y - self.notes_of(&row);
+                let (own, rest) = if row.height <= free + 0.01 {
+                    (row, None)
+                } else {
+                    let parts = row.row.as_ref().filter(|row| is_new || row.least <= free + 0.01);
+                    let part = |parts: &RowParts| Slab { heads: row.heads.clone(), ..row_slab(parts) };
+                    match parts.and_then(|row| split_row(row, free)) {
+                        Some((first, rest)) => (part(&first), Some(part(&rest))),
+                        None if is_new => (row, None),
+                        None => {
+                            rows.push_front(row);
+                            break;
+                        }
+                    }
+                };
+                let items = own.items.iter().map(|item| item.clone().moved(x - table.left, y));
+                let items: Vec<Item> = items.collect();
+                self.page().items.extend(items);
+                self.add_notes(&own);
+                y += own.height;
+                is_new = false;
+                if let Some(rest) = rest {
+                    rows.push_front(rest);
+                    break;
+                }
+            }
+            let Some(next) = rows.front() else { break };
+            let heads = next.heads.clone();
+            self.next_column();
+            (x, y) = (spot(self.column).0, self.y);
+            (start, is_new) = (y, true);
+            // They must leave some room for the rest.
+            let height = |heads: &Arc<Vec<Slab>>| heads.iter().map(|head| head.height).sum::<f64>();
+            let heads = heads.filter(|heads| height(heads) < (self.bottom() - y) * 0.6);
+            for head in heads.iter().flat_map(|heads| heads.iter()) {
+                let items: Vec<Item> = head.items.iter().map(|item| item.clone().moved(x - table.left, y)).collect();
+                self.page().items.extend(items);
+                y += head.height;
+            }
+        }
+        self.blockers.retain(|known| known.id != id);
+        self.blockers.push(Blocker::new(id, place, [x, start, x + width, y]));
+        self.has_table = true;
+        reaches_up && self.mark.is_some()
     }
 
     /// Sets a paragraph again if there is something in its way.
@@ -1551,35 +1974,73 @@ impl<'a> Builder<'a> {
         let (left, width) = self.own().columns[self.column];
         let blockers: Vec<Blocker> =
             self.blockers.iter().filter(|b| b.area[2] > left && b.area[0] < left + width && b.area[3] > top).cloned().collect();
-        let index = match &self.blocks[block] {
-            Block::Paragraph { laid, index } => {
-                let height = laid.text.height();
-                if !blockers.iter().any(|b| b.area[1] < top + height && b.area[3] > top) {
-                    return None;
-                }
-                let free = |line: f64, height: f64| free_part(&blockers, top + line, height, left, width);
-                let rules = Rules {
-                    paper: laid.paragraph.format.fill.unwrap_or(Color::WHITE),
-                    ..rules(self.own(), self.looks)
-                };
-                let text = TextLayout::new(&laid.paragraph, width, &rules, Some(&free));
-                let boxes = laid.boxes.iter().map(|own| TextBox { words: own.words.clone(), ..*own }).collect();
-                let new = Laid { paragraph: laid.paragraph.clone(), text, width, boxes, words: laid.words };
-                (*index, Arc::new(new))
-            }
-            _ => {
-                // Tables begin below.
-                let lowest = blockers.iter().filter(|b| b.area[1] < top + 20.0).map(|b| b.area[3]).fold(top, f64::max);
-                if lowest > self.y {
-                    self.y = lowest;
-                }
-                return None;
-            }
+        let Block::Paragraph { laid, index } = &self.blocks[block] else { return None };
+        let height = laid.text.height();
+        if !blockers.iter().any(|b| b.area[1] < top + height && b.area[3] > top) {
+            return None;
+        }
+        // Lines that go to the next page have nothing in their way.
+        let bottom = self.bottom() + self.slabs[block].first().map_or(0.0, |slab| slab.spare);
+        let free = |line: f64, height: f64| match top + line + height > bottom + 0.01 {
+            true => Some((0.0, width)),
+            false => free_part(&blockers, top + line, height, left, width),
         };
-        let (number, laid) = index;
-        let before = block.checked_sub(1).and_then(|i| self.blocks[i].format());
-        let next = self.blocks.get(block + 1);
-        Some(paragraph_slabs(number, &laid, before, next.and_then(Block::format), next.is_some(), Some(0), self.looks))
+        let rules = Rules {
+            paper: laid.paragraph.format.fill.or(self.looks.paper).unwrap_or(Color::WHITE),
+            ..rules(self.own(), self.looks)
+        };
+        let text = TextLayout::new(&laid.paragraph, width, &rules, Some(&free));
+        let boxes = laid.boxes.iter().map(|own| TextBox { words: own.words.clone(), ..*own }).collect();
+        let laid = Arc::new(Laid { paragraph: laid.paragraph.clone(), text, width, boxes, words: laid.words });
+        let (before, next) = neighbors(self.blocks, block);
+        let before = before.and_then(Block::format);
+        let mut slabs = paragraph_slabs(*index, &laid, before, next.and_then(Block::format), next.is_some(), Some(0), self.looks);
+        // The color behind the letters leaves these places free as well.
+        let mut y = top;
+        for (number, slab) in slabs.iter_mut().enumerate() {
+            y += if number == 0 { 0.0 } else { slab.gap };
+            let items = std::mem::take(&mut slab.items).into_iter().flat_map(|item| match item {
+                Item::Fill { area: [x, down, wide, high], color } => {
+                    let parts = free_parts(&blockers, y + down, high, left + x, wide).into_iter();
+                    parts.map(|(more, wide)| Item::Fill { area: [x + more, down, wide, high], color }).collect()
+                }
+                item => vec![item],
+            });
+            slab.items = items.collect();
+            y += slab.height;
+        }
+        Some(slabs)
+    }
+
+    /// Puts a table next to what is in its way if there is enough room, or below it.
+    fn move_aside(&mut self, block: usize) -> Option<Vec<Slab>> {
+        let Block::Table { table, cells, first } = &self.blocks[block] else { return None };
+        let (left, width) = self.own().columns[self.column];
+        let whole: f64 = table.widths.iter().sum();
+        let mut top = self.y + self.gap(self.slabs[block].first()?);
+        let height: f64 = self.slabs[block].iter().map(|row| row.height).sum();
+        let (from, to) = (left + table.left, left + table.left + whole);
+        let start = top;
+        for _ in 0..self.blockers.len() {
+            let is_near = |b: &&Blocker| b.area[1] < top + height && b.area[3] > top + 0.01;
+            let near: Vec<&Blocker> = self.blockers.iter().filter(is_near).collect();
+            if !near.iter().any(|b| b.area[0] < to - 0.01 && b.area[2] > from + 0.01) {
+                break;
+            }
+            let own: Vec<Blocker> = near.iter().map(|b| (*b).clone()).collect();
+            if let Some((x, room)) = free_part(&own, top, height, left, width.max(to - left)).filter(|free| free.1 >= whole) {
+                let mut table = table.clone();
+                table.left = table.left.clamp(x, x + room - whole);
+                let mut slabs = table_slabs(&table, cells, *first, Some(0), self.looks);
+                slabs.first_mut()?.gap = top - self.y;
+                return Some(slabs);
+            }
+            top = own.iter().map(|b| b.area[3]).fold(f64::MAX, f64::min);
+        }
+        if top > start && top < self.bottom() {
+            self.y += top - start;
+        }
+        None
     }
 
     /// Makes the columns of a section equally long.
@@ -1634,14 +2095,19 @@ impl<'a> Builder<'a> {
 
 /// The largest part of a line that nothing stands in, seen from the left side of the column.
 fn free_part(blockers: &[Blocker], top: f64, height: f64, left: f64, width: f64) -> Option<(f64, f64)> {
+    let parts = free_parts(blockers, top, height, left, width);
+    parts.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Where a line begins and how wide it is, between everything that stands in it.
+fn free_parts(blockers: &[Blocker], top: f64, height: f64, left: f64, width: f64) -> Vec<(f64, f64)> {
     let mut parts = vec![(left, left + width)];
     for blocker in blockers.iter().filter(|b| b.area[1] < top + height && b.area[3] > top + 0.01) {
         if blocker.wrap == Wrap::AboveAndBelow {
-            return None;
+            return Vec::new();
         }
         let [from, _, to, _] = blocker.area;
         parts = parts.into_iter().flat_map(|(a, b)| [(a, b.min(from)), (a.max(to), b)]).filter(|(a, b)| b > a).collect();
     }
-    let widest = parts.into_iter().max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))?;
-    Some((widest.0 - left, widest.1 - widest.0))
+    parts.into_iter().map(|(a, b)| (a - left, b - a)).collect()
 }

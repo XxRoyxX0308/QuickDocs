@@ -137,6 +137,15 @@ impl Doc {
         let part = self.need_part("styles", "word/styles.xml", "w:styles", "wordprocessingml.styles");
         // In other languages, the usual look has another id.
         let looks = self.looks();
+        // Its colors are those of this document. Not every program reads them from the theme.
+        look.walk_mut(&mut |e| {
+            for name in ["w:color", "w:fill", "w:val"] {
+                let has_own = e.attr(name).is_some_and(|own| Color::from_hex(own).is_some());
+                if let Some(color) = looks.theme.color(e, name).filter(|_| has_own) {
+                    e.set(name, color.hex());
+                }
+            }
+        });
         let usual = looks.usual.clone();
         for name in ["w:basedOn", "w:next"] {
             if let Some(e) = look.child_mut(name)
@@ -183,6 +192,11 @@ impl Doc {
     /// Adds a list, and returns its id.
     pub fn add_list(&mut self, has_numbers: bool) -> Option<String> {
         self.numbering().map(|numbering| lists::add(numbering, has_numbers))
+    }
+
+    /// Lets a level of a new list begin with this number.
+    pub fn begin_list_at(&mut self, id: &str, level: usize, start: i64) {
+        self.numbering().into_iter().for_each(|numbering| lists::begin_at(numbering, id, level, start));
     }
 
     /// Adds a list that looks like another one but counts from the start.
@@ -316,7 +330,8 @@ impl Doc {
         let notes = self.package.xml_mut(&part)?;
         for (id, kind) in [("-1", "separator"), ("0", "continuationSeparator")] {
             if !notes.all("w:footnote").any(|e| e.attr("w:type") == Some(kind)) {
-                let line = Element::new("w:p").add(Element::new("w:r").add(Element::new(&format!("w:{kind}"))));
+                let near = build(r#"<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>"#);
+                let line = Element::new("w:p").add(near).add(Element::new("w:r").add(Element::new(&format!("w:{kind}"))));
                 notes.push(Element::new("w:footnote").with("w:type", kind).with("w:id", id).add(line));
             }
         }
@@ -349,7 +364,7 @@ impl Doc {
         let about = Element::new("w:tblPr")
             .add(val("w:tblStyle", look))
             .add(Element::new("w:tblW").with("w:w", 5000).with("w:type", "pct"))
-            .add(val("w:tblLook", "0420").with("w:firstRow", 1).with("w:noVBand", 1));
+            .add(table_parts());
         let mut grid = Element::new("w:tblGrid");
         (0..columns).for_each(|_| grid.push(Element::new("w:gridCol").with("w:w", own)));
         let mut table = Element::new("w:tbl").add(about).add(grid);
@@ -481,7 +496,7 @@ impl Doc {
         let about = table.need("w:tblPr", &["w:tblPr", "w:tblGrid"]);
         about.remove_any(&["w:tblBorders", "w:shd"]);
         about.put(val("w:tblStyle", id), &TABLE_ORDER);
-        let look = val("w:tblLook", "0420").with("w:firstRow", 1).with("w:noVBand", 1);
+        let look = table_parts();
         about.put(look, &TABLE_ORDER);
         each_cell(table, &mut |_, _, cell| {
             if let Some(about) = cell.child_mut("w:tcPr") {
@@ -573,7 +588,7 @@ impl Doc {
 
     /// The header or footer that a section shows on pages of a kind, which is added if there is none.
     pub fn need_margin(&mut self, section: usize, kind: usize, is_footer: bool) -> Option<String> {
-        let (word, name) = if is_footer { ("footer", "w:footerReference") } else { ("header", "w:headerReference") };
+        let name = if is_footer { "w:footerReference" } else { "w:headerReference" };
         let kind_name = ["default", "first", "even"][kind.min(2)];
         let main = self.main().to_owned();
         let has_kind = |e: &&Element| e.name == name && e.attr("w:type").unwrap_or("default") == kind_name;
@@ -585,19 +600,28 @@ impl Doc {
             }
         }
         // All sections share it, unless an earlier one has something else.
+        self.add_margin(0, kind, is_footer)
+    }
+
+    /// Adds a header or footer to a section, and to the ones after it that do not have their own.
+    pub fn add_margin(&mut self, section: usize, kind: usize, is_footer: bool) -> Option<String> {
+        let (word, name) = if is_footer { ("footer", "w:footerReference") } else { ("header", "w:headerReference") };
+        let kind_name = ["default", "first", "even"][kind.min(2)];
+        let main = self.main().to_owned();
         let look = self.need_look(word, Kind::Paragraph);
         let part = self.package.free_name(&format!("word/{word}"), ".xml");
         let root = if is_footer { "w:ftr" } else { "w:hdr" };
         let tree = blank::part(root, &format!(r#"<w:p><w:pPr><w:pStyle w:val="{}"/></w:pPr></w:p>"#, escaped(&look)));
         self.package.insert_xml(&part, tree, &office(&format!("wordprocessingml.{word}")));
         let rel = self.package.relate(&main, word, &part);
-        let mut is_done = false;
-        self.change_sections(|section| {
-            if !std::mem::replace(&mut is_done, true) {
-                complete(section);
+        let mut index = 0;
+        self.change_sections(|own| {
+            if index == section {
+                complete(own);
                 let e = Element::new(name).with("xmlns:r", NS_R).with("w:type", kind_name).with("r:id", &rel);
-                section.children.insert(0, e.into());
+                own.children.insert(0, e.into());
             }
+            index += 1;
         });
         Some(part)
     }
@@ -1023,6 +1047,13 @@ fn remove_column(table: &mut Element, column: usize) -> bool {
     !table::rows(table).is_empty()
 }
 
+/// Says that the first row of a table looks different, and every other one. Word wants to read about
+/// all parts.
+fn table_parts() -> Element {
+    let parts = [("firstRow", 1), ("lastRow", 0), ("firstColumn", 0), ("lastColumn", 0), ("noHBand", 0), ("noVBand", 1)];
+    parts.iter().fold(val("w:tblLook", "0420"), |look, (name, is_on)| look.with(&format!("w:{name}"), is_on))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,6 +1096,23 @@ mod tests {
         assert_eq!(cells(&doc), [[("".to_owned(), 1), ("".to_owned(), 1)], [("e".to_owned(), 1), ("f".to_owned(), 1)]]);
         assert_eq!(doc.change_table(&Story::Body, 0, TableChange::Remove), Some(Spot::new(0, 0)));
         assert_eq!(flow::count(doc.body()), 1);
+    }
+
+    #[test]
+    fn looks_of_tables_have_the_colors_of_the_document() {
+        let mut doc = blank::new(&DESIGNS[1]);
+        doc.add_table(&Story::Body, Spot::default(), 3, 1, 300.0);
+        doc.set_table_look(&Story::Body, 0, "QuickDocs Colors");
+        let styles = doc.package.xml(&doc.package.related(doc.main(), "styles").unwrap()).unwrap();
+        let is_own = |e: &&Element| e.attr("w:styleId") == Some("QuickDocsColors");
+        let own = format!("{:?}", styles.elements().find(is_own).unwrap());
+        assert_eq!((own.matches("1F3864").count(), own.matches("2563A8").count()), (3, 0));
+        // Every other row has a color. Word only shows it if all six parts are named.
+        let table = doc.body().child("w:tbl").unwrap();
+        assert_eq!(table.at(&["w:tblPr", "w:tblLook"]).unwrap().attrs.len(), 7);
+        let rows = table::read(table, &doc.looks(), 300.0).rows;
+        let fills: Vec<Option<String>> = rows.iter().map(|row| row.cells[0].fill.map(|c| c.hex())).collect();
+        assert_eq!(fills, [Some("1F3864".to_owned()), None, Some("EDF1F0".to_owned())]);
     }
 
     #[test]

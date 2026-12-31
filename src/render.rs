@@ -36,7 +36,7 @@ pub fn draw(page: &Page, package: &Package, canvas: &mut dyn Canvas, at: Transfo
         }
     }
     for line in page.lines() {
-        draw_line(canvas, &line.laid, line.line, package, at.pre_translate(line.x as f32, line.y as f32));
+        draw_line(canvas, &line.laid, line.line, line.room, package, at.pre_translate(line.x as f32, line.y as f32));
     }
     float(canvas, false);
 }
@@ -59,13 +59,24 @@ pub fn links(page: &Page) -> Links {
     links
 }
 
-fn draw_line(canvas: &mut dyn Canvas, laid: &Laid, index: usize, package: &Package, at: Transform) {
+fn draw_line(canvas: &mut dyn Canvas, laid: &Laid, index: usize, room: Option<f64>, package: &Package, at: Transform) {
     laid.text.draw(canvas, index, at);
     let line = laid.text.lines[index];
     for (thing, x) in laid.text.things(index) {
         let drawing = &laid.paragraph.things[thing];
         let y = line.baseline - drawing.height;
+        let end = room.filter(|room| x + drawing.width > room + 0.5);
+        let inside = end.and_then(|end| {
+            let (w, h) = ((end - x).max(0.1) as f32, drawing.height as f32);
+            Area { x: x as f32, y: y as f32, w, h }.path()
+        });
+        if let Some(path) = &inside {
+            canvas.clip(path, FillRule::Winding, at);
+        }
         draw_drawing(canvas, laid, drawing, (false, thing), package, at.pre_translate(x as f32, y as f32));
+        if inside.is_some() {
+            canvas.unclip();
+        }
     }
 }
 
@@ -128,7 +139,7 @@ fn draw_drawing(canvas: &mut dyn Canvas, laid: &Laid, drawing: &Drawing, number:
         for (words, y) in words.into_iter().flat_map(|b| &b.words) {
             for (index, line) in words.text.lines.iter().enumerate() {
                 let (x, y) = (shape.insets[0], y + line.top);
-                draw_line(canvas, words, index, package, turned.pre_translate(x as f32, y as f32));
+                draw_line(canvas, words, index, None, package, turned.pre_translate(x as f32, y as f32));
             }
         }
     }

@@ -5,7 +5,7 @@ use crate::drawing::{self, Drawing, Rels, Source};
 use crate::inline::{self, PAGE_END, Piece, THING, What};
 use crate::lists::Suffix;
 use crate::package::Package;
-use crate::styles::{Format, Looks, Script, Style, length, value};
+use crate::styles::{Format, Looks, Script, Style, is_on, length, value};
 use crate::xml::{Element, is_true};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -95,6 +95,8 @@ struct Field {
     /// What to show, if it is not the result.
     shown: Option<String>,
     link: Option<String>,
+    /// It is a box in an old form, which is checked or not.
+    check: Option<bool>,
 }
 
 impl Field {
@@ -222,7 +224,10 @@ impl Reader<'_> {
     fn field(&self, paragraph: &mut Paragraph, base: &Style, fields: &mut Vec<Field>, piece: &Piece, e: &Element) {
         match (e.name.as_str(), piece.field_mark()) {
             (_, Some("begin")) => {
-                fields.push(Field { code: String::new(), has_result: false, shown: None, link: None });
+                let check = e.at(&["w:ffData", "w:checkBox"]).map(|check| {
+                    check.child("w:checked").or(check.child("w:default")).is_some_and(is_on)
+                });
+                fields.push(Field { code: String::new(), has_result: false, shown: None, link: None, check });
             }
             (_, Some("separate")) => {
                 if let Some(field) = fields.last_mut() {
@@ -233,6 +238,12 @@ impl Reader<'_> {
                 let Some(mut field) = fields.pop() else { return };
                 if !field.has_result {
                     field.begin_result(self.numbers);
+                }
+                if let Some(is_checked) = field.check {
+                    let style = self.style(base, piece.style.as_deref());
+                    paragraph.things.push(drawing::check_box(style.size, is_checked));
+                    let shown = Shown::Thing(paragraph.things.len() - 1);
+                    paragraph.runs.push(Run { typed: String::new(), style, shown, note: None });
                 }
                 // Nobody has calculated this one yet.
                 if let Some(text) = field.shown.filter(|text| !text.is_empty()) {
@@ -541,6 +552,19 @@ mod tests {
         assert_eq!(p.text(), "10");
         // Without a page, the old result has to do.
         assert_eq!(read(&xml, None).runs[0].shown, Shown::Same);
+    }
+
+    #[test]
+    fn forms_have_boxes() {
+        let field = |state: &str| {
+            format!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:checkBox><w:size w:val="24"/>{state}</w:checkBox></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMCHECKBOX </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+            )
+        };
+        let shapes = |state: &str| read(&field(state), None).things.iter().map(|thing| (thing.width, thing.shapes.len())).collect::<Vec<_>>();
+        let (empty, checked) = (shapes(r#"<w:default w:val="0"/>"#), shapes(r#"<w:default w:val="0"/><w:checked/>"#));
+        assert_eq!((empty.len(), checked.len()), (1, 1));
+        assert!(empty[0].0 > 11.0 && checked[0].1 > empty[0].1);
     }
 
     #[test]

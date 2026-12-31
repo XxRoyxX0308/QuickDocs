@@ -1,6 +1,7 @@
 //! A document as it is in the file, and the steps to go back.
 
 use crate::flow;
+use crate::google;
 use crate::package::{Package, Problem};
 use crate::xml::{Element, Node};
 
@@ -27,6 +28,7 @@ pub struct Doc {
 impl Doc {
     pub fn new(package: Package) -> Result<Doc, Problem> {
         let main = package.related("", "officeDocument").ok_or(Problem::Unknown)?;
+        crate::embedded::load(&package, &main);
         let mut doc = Doc { package, main };
         let body = doc.package.xml(&doc.main).and_then(|root| root.child("w:body")).ok_or(Problem::Unknown)?;
         // There is always a place to type.
@@ -54,6 +56,13 @@ impl Doc {
 
     fn notes_part(&self, kind: char) -> Option<String> {
         self.package.related(&self.main, if kind == 'f' { "footnotes" } else { "endnotes" })
+    }
+
+    /// The text that stands for the line above the notes of a page.
+    pub fn separator(&self) -> Option<Story> {
+        let notes = self.package.xml(&self.notes_part('f')?)?;
+        let own = notes.all("w:footnote").find(|e| e.attr("w:type") == Some("separator"))?;
+        Some(Story::Note('f', own.attr("w:id")?.to_owned()))
     }
 
     /// The part that a text is in, whose references it uses.
@@ -103,7 +112,12 @@ impl Doc {
     }
 
     pub fn write(&self) -> Result<Vec<u8>, String> {
-        self.package.write()
+        if google::origin(&self.package) == google::Origin::Other {
+            return self.package.write();
+        }
+        let mut packed = self.clone();
+        google::pack(&mut packed);
+        packed.package.write()
     }
 
     /// The text of a story, with a line for each paragraph.

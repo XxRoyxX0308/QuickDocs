@@ -1,7 +1,7 @@
 //! Opens files of all kinds, by what is in them and not by their names.
 
 use crate::doc::Doc;
-use crate::{markdown, odt};
+use crate::{google, markdown, odt};
 use crate::package::{Package, Problem, damaged};
 use std::path::Path;
 
@@ -42,7 +42,12 @@ pub fn from_bytes(bytes: &[u8], ending: &str, folder: Option<&Path>) -> Result<O
     if odt::is_it(bytes) {
         return Ok(Opened { doc: odt::read(bytes)?, is_converted: true });
     }
-    let doc = Doc::new(Package::read(bytes)?)?;
+    let mut doc = Doc::new(Package::read(bytes)?)?;
+    if google::is_its_file(&doc.package, doc.main()) {
+        google::settle(&mut doc);
+    } else if google::origin(&doc.package) != google::Origin::Other {
+        google::unpack(&mut doc);
+    }
     Ok(Opened { doc, is_converted: matches!(ending, "dotx" | "dotm") })
 }
 

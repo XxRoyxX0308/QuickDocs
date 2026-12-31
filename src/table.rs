@@ -1,6 +1,8 @@
 //! Reads tables: how wide the columns are, and which colors and lines each cell has.
 
 use crate::colors::Color;
+use crate::drawing::{At, Origin, Place, Position, Wrap};
+use crate::google::{self, PIXEL};
 use crate::styles::{Edge, Edges, Looks, is_on, length, length_of, value};
 use crate::xml::{Element, Node, is_true};
 use std::sync::Arc;
@@ -11,6 +13,8 @@ pub struct Table {
     /// The left side, seen from the column that the table is in.
     pub left: f64,
     pub rows: Vec<Row>,
+    /// Where it is, if the text flows around it.
+    pub place: Option<Place>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,7 +108,10 @@ impl Special {
     fn new(properties: Option<&Element>) -> Special {
         let look = properties.and_then(|p| p.child("w:tblLook"));
         let bits = look.and_then(|l| l.attr("w:val")).and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0x04A0);
-        let is = |name: &str, bit: u32| look.and_then(|l| l.attr(name)).map_or(bits & bit != 0, is_true);
+        // If there are some names, those that are missing count as if they were on.
+        let names = ["w:firstRow", "w:lastRow", "w:firstColumn", "w:lastColumn", "w:noHBand", "w:noVBand"];
+        let has_names = look.is_some_and(|l| names.iter().any(|name| l.attr(name).is_some()));
+        let is = |name: &str, bit: u32| look.and_then(|l| l.attr(name)).map_or(has_names || bits & bit != 0, is_true);
         Special {
             first_row: is("w:firstRow", 0x20),
             last_row: is("w:lastRow", 0x40),
@@ -116,9 +123,9 @@ impl Special {
     }
 }
 
-/// The place of a cell in the table.
+/// Which cell of the table it is.
 #[derive(Clone, Copy)]
-struct Place {
+struct Spot {
     row: usize,
     rows: usize,
     is_left: bool,
@@ -132,6 +139,34 @@ enum Region {
     Row,
     Column,
     Cell,
+}
+
+/// Where a table is that the text flows around. It stands this much further to the left.
+fn place_of(e: &Element, out: f64) -> Place {
+    let from = |name: &str, other: Origin| match e.attr(name) {
+        Some("page") => Origin::Page,
+        Some("margin") => Origin::Margin,
+        Some("text") => Origin::Text,
+        _ => other,
+    };
+    let at = |side: &str, distance: &str| match e.attr(side) {
+        Some("center") => At::Share(0.5),
+        Some("right" | "bottom" | "outside") => At::Share(1.0),
+        Some("left" | "top" | "inside") => At::Share(0.0),
+        _ => At::Distance(length_of(e, distance).unwrap_or(0.0)),
+    };
+    let room = ["w:leftFromText", "w:topFromText", "w:rightFromText", "w:bottomFromText"];
+    let across = match at("w:tblpXSpec", "w:tblpX") {
+        At::Distance(distance) => At::Distance(distance - out),
+        side => side,
+    };
+    Place {
+        across: Position { from: from("w:horzAnchor", Origin::Text), at: across },
+        down: Position { from: from("w:vertAnchor", Origin::Margin), at: at("w:tblpYSpec", "w:tblpY") },
+        wrap: Wrap::Around,
+        is_behind: false,
+        room: room.map(|name| length_of(e, name).unwrap_or(0.0)),
+    }
 }
 
 /// Reads a table that stands in a column with this width.
@@ -158,18 +193,26 @@ pub fn read(e: &Element, looks: &Looks, room: f64) -> Table {
     let widths = widths(e, properties, &rows, room);
     let whole: f64 = widths.iter().sum();
     let align = from_table("w:jc").last().and_then(|e| e.attr("w:val")).unwrap_or("left");
+    let place = properties.and_then(|p| p.child("w:tblpPr")).filter(|_| looks.origin != google::Origin::Google);
+    // Older files count from the text in the first cell, and not from its left side.
+    let out = if looks.is_modern { 0.0 } else { margins[0] };
+    let place = place.map(|e| place_of(e, out));
     let left = match align {
+        _ if place.is_some() => match place.as_ref().map(|place| place.across.at) {
+            Some(At::Share(share)) => (room - whole) * share,
+            Some(At::Distance(distance)) => distance,
+            None => 0.0,
+        },
         "center" => (room - whole) / 2.0,
         "right" | "end" => room - whole,
         _ => {
             let indent = from_table("w:tblInd").last().and_then(|e| length_of(e, "w:w")).unwrap_or(0.0);
-            // Older files count from the text in the first cell, and not from its left side.
-            if looks.is_modern { indent } else { indent - margins[0] }
+            indent - out
         }
     };
 
     let count = rows.len();
-    let mut table = Table { widths, left, rows: Vec::new() };
+    let mut table = Table { widths, left, rows: Vec::new(), place };
     for (index, row) in rows.into_iter().enumerate() {
         let about = row.child("w:trPr");
         let has = |name: &str| about.and_then(|a| a.child(name)).is_some_and(is_on);
@@ -180,7 +223,7 @@ pub fn read(e: &Element, looks: &Looks, room: f64) -> Table {
         let mut own = Vec::new();
         for (number, cell) in cells.into_iter().enumerate() {
             let span = span(cell);
-            let place = Place { row: index, rows: count, is_left: number == 0, is_right: number == last };
+            let place = Spot { row: index, rows: count, is_left: number == 0, is_right: number == last };
             // Which special parts of the look this cell belongs to.
             let mut names: Vec<(&str, Region)> = Vec::new();
             let (is_top, is_bottom) = (index == 0, index + 1 == count);
@@ -228,7 +271,8 @@ pub fn read(e: &Element, looks: &Looks, room: f64) -> Table {
                     parts.extend(own.map(|e| (e.clone(), region)));
                 }
             }
-            own.push(read_cell(cell, looks, &parts, properties, margins, place, (column, span)));
+            let tables = [properties, row.child("w:tblPrEx")];
+            own.push(read_cell(cell, looks, &parts, tables, margins, place, (column, span)));
             column += span;
         }
         table.rows.push(Row {
@@ -243,7 +287,29 @@ pub fn read(e: &Element, looks: &Looks, room: f64) -> Table {
     let heads = table.rows.iter().take_while(|row| row.is_head).count();
     let has_other = heads < table.rows.len();
     table.rows.iter_mut().skip(if has_other { heads } else { 0 }).for_each(|row| row.is_head = false);
+    if looks.is_ours() {
+        follow_google(&mut table, !from_table("w:tblBorders").is_empty());
+    }
     table
+}
+
+/// Margins in Google Docs are whole pixels, and in tables with lines they come on top of the height
+/// that rows are said to have.
+fn follow_google(table: &mut Table, has_lines: bool) {
+    let pixels = |points: f64| (points / PIXEL).round() * PIXEL;
+    for row in table.rows.iter_mut() {
+        let rest = |cell: &Cell| cell.margins[1] + if row.is_exact { 0.0 } else { cell.margins[3] };
+        if has_lines && row.height > 0.0 {
+            row.height += row.cells.iter().map(rest).fold(0.0, f64::max);
+        }
+        for cell in &mut row.cells {
+            cell.margins = cell.margins.map(pixels);
+            // The text at least does not begin on the line.
+            if cell.edges.left.is_some() {
+                cell.margins[0] = cell.margins[0].max(PIXEL);
+            }
+        }
+    }
 }
 
 fn read_margins(margins: &mut [f64; 4], e: &Element) {
@@ -259,9 +325,10 @@ fn read_cell(
     cell: &Arc<Element>,
     looks: &Looks,
     parts: &[(Arc<Element>, Region)],
-    table: Option<&Element>,
+    // What the table says, and what is different in this row.
+    tables: [Option<&Element>; 2],
     mut margins: [f64; 4],
-    place: Place,
+    place: Spot,
     (column, span): (usize, usize),
 ) -> Cell {
     let own = cell.child("w:tcPr");
@@ -292,7 +359,7 @@ fn read_cell(
             read_edges(borders, *region);
         }
     }
-    if let Some(borders) = table.and_then(|t| t.child("w:tblBorders")) {
+    for borders in tables.iter().flatten().filter_map(|t| t.child("w:tblBorders")) {
         read_edges(borders, Region::Whole);
     }
     for (part, region) in parts {
@@ -304,8 +371,11 @@ fn read_cell(
             fill = looks.theme.fill(shade);
         }
     }
-    if let Some(shade) = table.and_then(|t| t.child("w:shd")) {
+    for shade in tables.iter().flatten().filter_map(|t| t.child("w:shd")) {
         fill = looks.theme.fill(shade).or(fill);
+    }
+    if let Some(e) = tables[1].and_then(|t| t.child("w:tblCellMar")) {
+        read_margins(&mut margins, e);
     }
     for about in parts.iter().filter_map(|(part, _)| part.child("w:tcPr")).chain(own) {
         if let Some(e) = about.child("w:tcMar") {
@@ -399,6 +469,18 @@ mod tests {
         assert_eq!(table(r#"<w:gridCol w:w="2000"/>"#, ""), [100.0, 200.0]);
         let half = r#"<w:tblW w:w="2500" w:type="pct"/>"#;
         assert_eq!(table(r#"<w:gridCol w:w="2000"/><w:gridCol w:w="4000"/>"#, half), [50.0, 100.0]);
+    }
+
+    #[test]
+    fn parts_of_a_table_that_are_not_named_are_special() {
+        // Measured in Word: the last row is special here, and there are no colors for every other row.
+        let special = |about: &str| {
+            let own = Special::new(Some(&build(&format!("<w:tblPr><w:tblLook {about}/></w:tblPr>"))));
+            [own.first_row, own.last_row, own.row_bands, own.column_bands]
+        };
+        assert_eq!(special(r#"w:val="0420" w:firstRow="1" w:noVBand="1""#), [true, true, false, false]);
+        assert_eq!(special(r#"w:val="0420" w:firstRow="0" w:lastRow="0" w:noHBand="0" w:noVBand="1""#), [false, false, true, false]);
+        assert_eq!(special(r#"w:val="0420""#), [true, false, true, false]);
     }
 
     #[test]

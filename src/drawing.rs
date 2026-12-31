@@ -17,6 +17,8 @@ pub struct Drawing {
     /// In points.
     pub width: f64,
     pub height: f64,
+    /// A line as wide as the text.
+    pub is_rule: bool,
     pub shapes: Vec<Shape>,
     pub description: String,
     /// `None` for one that stands in the text like a letter.
@@ -93,6 +95,28 @@ pub enum Body {
     Unknown,
 }
 
+/// The box of an old form, about as large as the letters next to it.
+pub fn check_box(size: f64, is_checked: bool) -> Drawing {
+    let side = size * 0.8;
+    let shape = |name: &str, flips: (bool, bool)| Shape {
+        area: [size * 0.15, 0.0, side, side],
+        turn: 0.0,
+        flips,
+        body: Body::Preset(name.to_owned(), Vec::new()),
+        fill: None,
+        line: Some(Line { color: Color::BLACK, width: 0.75, kind: EdgeKind::Solid, tips: (false, false) }),
+        words: None,
+        insets: [0.0; 4],
+        anchor: 0.0,
+    };
+    let mut shapes = vec![shape("rect", (false, false))];
+    if is_checked {
+        shapes.extend([shape("line", (false, false)), shape("line", (true, false))]);
+    }
+    let description = if is_checked { "\u{2612}" } else { "\u{2610}" }.to_owned();
+    Drawing { width: size * 1.12, height: side, is_rule: false, shapes, description, place: None }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Line {
     pub color: Color,
@@ -141,7 +165,7 @@ fn read_drawing(e: &Element, source: Source) -> Option<Drawing> {
     let about = own.child("wp:docPr");
     let description = about.and_then(|a| a.attr("descr")).unwrap_or_default().to_owned();
     let place = (own.name == "wp:anchor").then(|| read_place(own));
-    Some(Drawing { width, height, shapes, description, place })
+    Some(Drawing { width, height, is_rule: false, shapes, description, place })
 }
 
 fn read_place(anchor: &Element) -> Place {
@@ -338,8 +362,18 @@ fn read_old(e: &Element, source: Source) -> Option<Drawing> {
         let has_unit = value.ends_with(|c: char| c.is_ascii_alphabetic());
         if has_unit { crate::styles::length(value) } else { value.parse::<f64>().ok().map(|v| v * 0.75) }
     };
-    let (width, height) = (length("width")?.clamp(0.0, 10_000.0), length("height")?.clamp(0.0, 10_000.0));
+    // Lines say where they begin and where they end.
+    let end = |name: &str| {
+        let (x, y) = own.attr(name).filter(|_| own.name == "v:line")?.split_once(',')?;
+        Some((crate::styles::length(x)?, crate::styles::length(y)?))
+    };
+    let (from, to) = end("from").zip(end("to")).unwrap_or_default();
+    let (left, top) = (from.0.min(to.0), from.1.min(to.1));
+    let size = |name: &str, own: f64| length(name).or((own > 0.0 || from != to).then_some(own));
+    let (width, height) = (size("width", (to.0 - from.0).abs())?, size("height", (to.1 - from.1).abs())?);
+    let (width, height) = (width.clamp(0.0, 10_000.0), height.clamp(0.0, 10_000.0));
     let mut shape = Shape::new([0.0, 0.0, width, height], Body::Unknown);
+    shape.flips = (to.0 < from.0, to.1 < from.1);
     if let Some(data) = own.child("v:imagedata") {
         let rel = data.attr("r:id").or(data.attr("r:pict")).and_then(|id| source.rels.get(id));
         if let Some(rel) = rel.filter(|rel| !rel.is_outside) {
@@ -369,7 +403,7 @@ fn read_old(e: &Element, source: Source) -> Option<Drawing> {
         shape.words = words.and_then(Node::element).cloned();
     }
     let place = (css.get("position") == Some(&"absolute")).then(|| {
-        let position = |side: &str, from: &str, align: &str| Position {
+        let position = |side: &str, start: f64, from: &str, align: &str| Position {
             from: match css.get(from).copied() {
                 Some("page") => Origin::Page,
                 Some("margin") => Origin::Margin,
@@ -379,13 +413,13 @@ fn read_old(e: &Element, source: Source) -> Option<Drawing> {
                 Some("center") => At::Share(0.5),
                 Some("right" | "bottom") => At::Share(1.0),
                 Some("left" | "top") => At::Share(0.0),
-                _ => At::Distance(length(side).unwrap_or(0.0)),
+                _ => At::Distance(length(side).unwrap_or(0.0) + start),
             },
         };
         let wrap = own.elements().find(|c| c.name == "w10:wrap").and_then(|w| w.attr("type"));
         Place {
-            across: position("margin-left", "mso-position-horizontal-relative", "mso-position-horizontal"),
-            down: position("margin-top", "mso-position-vertical-relative", "mso-position-vertical"),
+            across: position("margin-left", left, "mso-position-horizontal-relative", "mso-position-horizontal"),
+            down: position("margin-top", top, "mso-position-vertical-relative", "mso-position-vertical"),
             wrap: match wrap {
                 Some("topAndBottom") => Wrap::AboveAndBelow,
                 Some("square" | "tight" | "through") => Wrap::Around,
@@ -396,7 +430,8 @@ fn read_old(e: &Element, source: Source) -> Option<Drawing> {
         }
     });
     let description = own.attr("alt").unwrap_or_default().to_owned();
-    Some(Drawing { width, height, shapes: vec![shape], description, place })
+    let is_rule = width == 0.0 && place.is_none() && matches!(own.attr("o:hr"), Some("t" | "true"));
+    Some(Drawing { width, height, is_rule, shapes: vec![shape], description, place })
 }
 
 /// A picture that stands in the text like a letter, ready to be put into a run.
@@ -410,6 +445,46 @@ pub fn picture(rel: &str, id: u32, name: &str, width: f64, height: f64) -> Eleme
         pic = crate::xml::NS_PIC,
         r = crate::xml::NS_R,
     ))
+}
+
+/// Lets a drawing that stands in the text like a letter have a place of its own.
+pub fn set_free(drawing: &mut Element, place: &Place) {
+    let Some(e) = drawing.child_mut("wp:inline") else { return };
+    let units = |points: f64| (points * EMU).round() as i64;
+    let position = |name: &str, position: &Position, shares: [&str; 3]| {
+        let from = match (position.from, shares[0]) {
+            (Origin::Page, _) => "page",
+            (Origin::Margin, _) => "margin",
+            (Origin::Text, "left") => "column",
+            (Origin::Text, _) => "paragraph",
+        };
+        let inside = match position.at {
+            At::Distance(distance) => Element::new("wp:posOffset").with_text(&units(distance).to_string()),
+            At::Share(share) => Element::new("wp:align").with_text(shares[(share * 2.0).round() as usize % 3]),
+        };
+        Element::new(name).with("relativeFrom", from).add(inside)
+    };
+    let wrap = match place.wrap {
+        Wrap::None => Element::new("wp:wrapNone"),
+        Wrap::Around => Element::new("wp:wrapSquare").with("wrapText", "bothSides"),
+        Wrap::AboveAndBelow => Element::new("wp:wrapTopAndBottom"),
+    };
+    e.name = "wp:anchor".to_owned();
+    for (name, room) in ["distL", "distT", "distR", "distB"].iter().zip(place.room) {
+        e.set(name, units(room.max(0.0)));
+    }
+    let behind = i32::from(place.is_behind);
+    for (name, value) in [("simplePos", 0), ("relativeHeight", 1), ("behindDoc", behind), ("locked", 0), ("layoutInCell", 1), ("allowOverlap", 1)] {
+        e.set(name, value);
+    }
+    let start = [
+        Element::new("wp:simplePos").with("x", 0).with("y", 0),
+        position("wp:positionH", &place.across, ["left", "center", "right"]),
+        position("wp:positionV", &place.down, ["top", "center", "bottom"]),
+    ];
+    e.children.splice(0..0, start.map(Node::from));
+    let size = e.children.iter().position(|node| node.is("wp:extent")).unwrap_or(0);
+    e.children.insert(size + 1, wrap.into());
 }
 
 /// Changes the size of a drawing, in points.
@@ -454,6 +529,21 @@ mod tests {
     }
 
     #[test]
+    fn drawings_can_leave_the_text() {
+        let place = Place {
+            across: Position { from: Origin::Text, at: At::Distance(-10.0) },
+            down: Position { from: Origin::Page, at: At::Share(1.0) },
+            wrap: Wrap::Around,
+            is_behind: false,
+            room: [9.0, 0.0, 9.0, 3.0],
+        };
+        let mut e = picture("rId7", 1, "a", 50.0, 25.0);
+        set_free(&mut e, &place);
+        let drawing = read_xml(&String::from_utf8(e.to_bytes()).unwrap());
+        assert_eq!((drawing.width, drawing.place), (50.0, Some(place)));
+    }
+
+    #[test]
     fn older_pictures_have_their_size_in_a_style() {
         let drawing = read_xml(
             r#"<w:pict><v:shapetype/><v:shape style="position:absolute;margin-left:10pt;margin-top:-5pt;width:96;height:1in;z-index:-1"><v:imagedata r:id="rId7"/></v:shape></w:pict>"#,
@@ -461,6 +551,17 @@ mod tests {
         assert_eq!((drawing.width, drawing.height), (72.0, 72.0));
         let place = drawing.place.unwrap();
         assert_eq!((place.across.at, place.is_behind), (At::Distance(10.0), true));
+    }
+
+    #[test]
+    fn older_lines_go_from_one_point_to_another() {
+        let drawing = read_xml(
+            r#"<w:pict><v:line style="position:absolute;z-index:1" from="90pt,20pt" to="30pt,60pt" strokecolor="red"/></w:pict>"#,
+        );
+        assert_eq!((drawing.width, drawing.height), (60.0, 40.0));
+        let place = drawing.place.unwrap();
+        assert_eq!((place.across.at, place.down.at), (At::Distance(30.0), At::Distance(20.0)));
+        assert!(drawing.shapes[0].line.is_some());
     }
 
     #[test]

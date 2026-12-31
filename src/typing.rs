@@ -6,7 +6,7 @@
 
 use crate::colors::Color;
 use crate::flow::{self, Spot};
-use crate::inline::{self, Around, PAGE_END, Piece, THING, What};
+use crate::inline::{self, Around, COLUMN_END, PAGE_END, Piece, THING, What};
 use crate::styles::{Align, Caps, Looks, MARKERS, Script, Style, Underline, value};
 use crate::xml::{Element, Node};
 use std::ops::Range;
@@ -219,7 +219,7 @@ fn style_at(pieces: &[Piece], index: usize) -> Option<(Option<Arc<Element>>, Vec
 /// The pieces for text without paragraph ends. `\u{b}` is a new line, and `\u{c}` a new page.
 fn pieces_of(text: &str, style: &Option<Arc<Element>>, around: &[Around]) -> Vec<Piece> {
     let mut pieces = Vec::new();
-    let is_sign = |c: char| matches!(c, '\t' | '\u{b}' | PAGE_END | '\u{AD}');
+    let is_sign = |c: char| matches!(c, '\t' | '\u{b}' | PAGE_END | COLUMN_END | '\u{AD}');
     for part in text.split_inclusive(is_sign) {
         let letters = part.trim_end_matches(is_sign);
         if !letters.is_empty() {
@@ -229,6 +229,7 @@ fn pieces_of(text: &str, style: &Option<Arc<Element>>, around: &[Around]) -> Vec
             Some('\t') => Element::new("w:tab"),
             Some('\u{b}') => Element::new("w:br"),
             Some(PAGE_END) => Element::new("w:br").with("w:type", "page"),
+            Some(COLUMN_END) => Element::new("w:br").with("w:type", "column"),
             Some(_) => Element::new("w:softHyphen"),
             None => continue,
         };
@@ -795,7 +796,7 @@ pub fn text_between(body: &Element, from: Spot, to: Spot) -> String {
         let text = inline::text(p);
         let start = if index == from.paragraph { from.at } else { 0 };
         let end = if index == to.paragraph { to.at.min(text.len()) } else { text.len() };
-        lines.push(text.get(start..end).unwrap_or_default().replace([THING, PAGE_END, '\u{AD}'], ""));
+        lines.push(text.get(start..end).unwrap_or_default().replace([THING, PAGE_END, COLUMN_END, '\u{AD}'], ""));
     }
     lines.join("\n")
 }

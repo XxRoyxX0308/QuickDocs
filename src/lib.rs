@@ -7,13 +7,14 @@
 //! - `doc`: a document and its texts, with undo
 //! - `flow`, `inline`: finding paragraphs, and the letters in them
 //! - `typing`, `edit`: changes to text, and to everything else
-//! - `styles`, `lists`: how text looks, with `colors` and `fonts`
+//! - `styles`, `lists`: how text looks, with `colors` and `fonts`, which can be `embedded`
 //! - `words`, `table`, `drawing`: paragraphs, tables and drawings with everything looked up, made
 //!   of `shapes` and `images` (with `metafile`)
 //! - `text`, `pages`: putting paragraphs into lines, and lines on pages
 //! - `render`: drawing a page on a `canvas`, which is a picture (`raster`) or a `pdf` (with `flat`)
 //! - `blank`: new documents
 //! - `open`: files of all kinds. `odt` and `markdown` make new documents of them
+//! - `google`: what documents need to look the same in Google Docs
 //! - `export`, `job`: PDF, Markdown and text, made in the background
 //! - `document`: what is open right now, and everything the window can do with it
 //! - `app`: the window, made of the headings at the left (`outline`), the pages (`sheet`), the panel
@@ -31,11 +32,13 @@ pub mod doc;
 pub mod document;
 pub mod drawing;
 pub mod edit;
+pub mod embedded;
 pub mod export;
 pub mod find;
 pub mod flat;
 pub mod flow;
 pub mod fonts;
+pub mod google;
 pub mod icon;
 pub mod images;
 pub mod inline;
